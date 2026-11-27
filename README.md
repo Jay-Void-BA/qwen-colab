@@ -1,101 +1,94 @@
-<div align="center">
+# 在一张 Colab G4 上运行 DeepSeek V4.1 Flash
 
-<h1>DeepSeek V4.1 Flash on one Colab GPU</h1>
+简体中文 · [English](README.en.md)
 
-<p><b>The uncensored 249 GB model as your own OpenAI-compatible endpoint, at over 100 tokens a second.</b><br>
-One command, one Google Colab G4, no server of your own.<br>
-Runs on a Google AI Pro subscription: 200 compute units every month, about 9 per hour of use.</p>
+在 Google Colab G4 上运行约 249 GB 的 DeepSeek V4.1 Flash 量化模型，通过本地 OpenAI 兼容端点接入应用。支持图像输入、工具调用和独立的推理输出。
 
 https://github.com/user-attachments/assets/6ab03b08-6992-4fc6-8d6a-9c809c8c6336
 
-</div>
+## 快速开始
 
-## Quick start
-
-You need a Google AI Pro subscription (200 Colab compute units a month) or Colab Pro (100 a month), Python 3.9 or newer and an SSH client. It runs on Linux, macOS and Windows (PowerShell or cmd; type `python` if `python3` is not found).
+准备可用的 Colab 计算单元（例如 Google AI Pro 或 Colab Pro）、Python 3.9+ 和 OpenSSH 客户端。`llm.py` 使用 Python 标准库，Colab CLI 0.8.0 单独需要 Python 3.12+。首次运行可通过 uv 为 Colab CLI 安装合适的 Python。
 
 ```bash
-git clone https://github.com/leonxger/deepseek-colab.git deepseek-colab && cd deepseek-colab
+git clone https://github.com/Jay-Void-BA/deepseek-colab.git
+cd deepseek-colab
 python3 llm.py up
 ```
 
-The first run offers to install Google's Colab CLI, walks you through the Google login and asks for a few defaults (image input, context size, reasoning effort, idle stop; Enter keeps each one). Then it starts a G4 GPU and shows each step until your endpoint is ready:
+Linux、macOS 和 Windows 均可使用。Windows 如果没有 `python3`，请改用 `python` 或 `py -3`。首次启动时，终端会提示安装 Colab CLI、登录 Google 并选择默认设置。GPU 就绪后，屏幕会显示端点地址、API 密钥和模型名。
 
-```text
-Starting a Colab G4 GPU · about 4 minutes
+### 中文界面
 
-   0:06  ✓  G4 GPU allocated
-   0:12  ✓  image encoder downloaded (1 GB)
-   0:19  ✓  draft model downloaded (8 GB)
-   0:21  ✓  uncensored tensors downloaded (1.7 GB)
-   0:55  ✓  model downloaded (138 GB)
-   2:19  ✓  llama.cpp built
-   2:34  ✓  model loaded onto the GPU
-   2:41  ✓  RAM freed, cold experts pinned
-   3:22  ✓  Engram table loaded (110 GB)
-   3:23  ✓  warmup answer done
+系统语言为中文时会自动显示简体中文。也可以用 `LLM_LANG=zh` 或 `LLM_LANG=en` 指定界面语言。在 Bash 或 Zsh 中运行
 
-✓ Ready after 3:24
-
-  Base URL   http://127.0.0.1:18080/v1
-  API key    sk-ds41-3f9c...
-  Models     ds41 (effort 50) · ds41-max (effort max)
-  Context    262,144 tokens per request · image input on · about 105.6 tok/s
-
-  Try it     python3 llm.py ask "Hello!"
-  opencode   python3 llm.py opencode [project folder]
-  Stop       python3 llm.py down
-
-  ● GPU running   idle 2:13 · stops in 7:47   ran 6:31 · about 0.97 compute units
+```bash
+LLM_LANG=zh python3 llm.py up
 ```
 
-The last line stays live: GPU on or off, the countdown to the automatic stop, the cost so far. Paste the base URL and key into any OpenAI-compatible app: Open WebUI, the OpenAI SDKs, curl. `python3 llm.py opencode` starts opencode already connected, in any shell. After 10 minutes without requests the GPU stops by itself, and the next request starts it again. `python3 llm.py down` stops everything right away.
+在 PowerShell 中运行
 
-## What you get
+```powershell
+$env:LLM_LANG = "zh"
+python llm.py up
+```
 
-| | Images on (default) | Text only, up to 131K (`--fast`) |
+本地端点启动时读取语言、认证方式和分配超时。要更改这些设置，请先停止正在运行的后台端点。
+
+### Colab CLI 与登录
+
+默认安装经过兼容性验证的官方 `google-colab-cli==0.8.0`。已有的 `colab` 命令会直接使用，可用 `colab version` 查看版本，也可以通过 `LLM_COLAB` 指定可执行文件。手动安装命令为
+
+```bash
+uv tool install --python 3.12 google-colab-cli==0.8.0
+```
+
+默认通过 OAuth2 登录。Colab CLI 0.8.0 将凭据存入系统密钥环，请在首次登录时解锁密钥环。已配置 Google Application Default Credentials（ADC）的环境可设置 `LLM_COLAB_AUTH=adc`。ADC 需要 Colab 作用域，详见官方认证说明。[Colab CLI 认证文档](https://github.com/googlecolab/google-colab-cli/blob/v0.8.0/docs/04_automation_and_utility.md)
+
+## 等待和费用
+
+- 分配前先查询已有 Colab 会话和余额。等待 G4 分配时，终端会显示倒计时，默认超时为 **180 秒**。
+- 可用 `LLM_ALLOC_TIMEOUT` 调整到 1–600 秒。比如 Bash 中的 `LLM_ALLOC_TIMEOUT=300 python3 llm.py up`，或在 PowerShell 中先执行 `$env:LLM_ALLOC_TIMEOUT = "300"`。
+- 第一次分配失败时，终端会显示 Colab 返回的信息。遇到配额或容量拒绝时，可运行 `status` 查看余额和会话，运行 `logs` 查看本地日志。
+- G4 有可用容量时，从启动到端点就绪通常约 4 分钟。费用约为每小时 9 个计算单元。默认空闲 10 分钟后释放 GPU，下次请求会重新启动。运行 `python3 llm.py down` 可以立即发起停止。
+
+## 连接应用
+
+| 项目 | 值 |
+| --- | --- |
+| OpenAI Base URL | `http://127.0.0.1:18080/v1` |
+| API 密钥 | `up` 和 `status` 显示的密钥，保存在 `state/api_key` |
+| 模型 | `ds41` 使用默认推理强度，`ds41-max` 使用最高推理强度 |
+
+```bash
+python3 llm.py ask "你好，请介绍一下自己。"
+python3 llm.py opencode
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `python3 llm.py setup` | 安装工具、登录并生成本地密钥 |
+| `python3 llm.py up --fast` | 使用纯文本和 131K 上下文的快速配置启动 |
+| `python3 llm.py status` | 查看本地端点、Colab 会话和用量 |
+| `python3 llm.py watch` | 实时查看请求、空闲倒计时和费用 |
+| `python3 llm.py settings` | 配置图像输入、上下文、推理强度和自动停止 |
+| `python3 llm.py logs` | 查看本地日志及 GPU 上的启动进度 |
+| `python3 llm.py down` | 释放 GPU 并停止本地后台端点 |
+
+## 性能与架构
+
+| 原项目在 G4 上的测试结果 | 图像输入开启（默认） | 纯文本快速配置 |
 | --- | --- | --- |
-| Decode speed | 105.6 tok/s | 118.7 tok/s |
-| Context per request | 262,144 tokens | 131,072 tokens |
-| Image input | yes | no |
-| First token, 8K / 32K prompt | 9.9 / 27.8 s | 8.8 / 23.4 s |
-| Follow-up turns (prompt cache) | about 1 s | about 1 s |
+| 解码速度 | 105.6 token/秒 | 118.7 token/秒 |
+| 单次请求上下文 | 262,144 token | 131,072 token |
+| 8K / 32K 输入的首 token 用时 | 9.9 / 27.8 秒 | 8.8 / 23.4 秒 |
 
-Image input and context size are separate settings. Text only up to 131K gets the faster memory layout; everything else runs at the left column's speed. Both serve two requests at a time, with tool calling and separate reasoning output. Speeds are the average of six fixed answers at reasoning effort max.
+`llm.py` 在本机运行代理，通过 SSH 隧道连接 Colab VM。`vm/` 负责下载模型、构建 llama.cpp 和运行推理服务。G4 显存保存常用的专家权重，其余专家权重和 Engram 表驻留在 VM 内存中。DSpark 草稿模型用于加速解码。
 
-## What it costs
+<img src="docs/assets/architecture.svg" width="820" alt="本机 OpenAI 兼容端点通过 SSH 隧道连接 Colab G4 VM">
 
-This project costs about **9 Colab compute units per hour** (8.9 measured) while the GPU runs.
+- 平台安装、完整参数和故障排查。[安装指南（英文）](SETUP.md)
+- 显存布局、启动步骤和 llama.cpp 补丁。[架构详解（英文）](docs/how-it-works.md)
+- 使用模拟 Colab CLI、SSH 和模型服务运行本地测试。[测试文件](tests/test_llm.py)
 
-| Plan | Compute units every month | GPU hours |
-| --- | --- | --- |
-| Google AI Pro | 200 | about 22 |
-| Colab Pro | 100 | about 11 |
-
-Each start spends about 4 minutes (about 0.6 units) on downloading and loading. When you're not using it, nothing runs and nothing is billed.
-
-## How it works
-
-<img src="docs/assets/architecture.svg" width="820" alt="Your computer runs llm.py, a local OpenAI endpoint, connected through an SSH tunnel to a Google Colab G4 VM. The GPU (96 GB) holds attention, dense layers, about 7,800 hot experts, the draft model, the KV cache and the image encoder. RAM (190 GB) holds the 110.6 GB Engram table and all other experts, which are copied to the GPU on a miss. Hugging Face supplies about 260 GB per start.">
-
-- **The model.** ISTA-DASLab's 2-bit GSQ-RCO quantization of DeepSeek V4.1 Flash, which matched the original on their AIME, GPQA and LiveCodeBench runs. At every start, AtomicChat's 82 uncensored tensors are spliced in.
-- **The memory trick.** Each token uses 6 of the 384 experts in a layer, and some experts are used far more than others. The hottest 7,800 live on the GPU. The rest wait in RAM and cross PCIe only on a miss.
-- **The speed.** A small draft model guesses two tokens ahead and the big model checks both in one pass. On top of that, llama.cpp gets 22 patches: fused kernels, an expert cache that runs on the GPU, copies aligned to whole memory lines. Every one was checked to produce the same tokens as the build before it, within floating-point noise.
-
-<img src="docs/assets/speed.svg" width="820" alt="Decode speed by milestone: first run on IQ2_XS 43.5 tokens per second, GPU expert cache 70, draft model 87, fused kernels 100, device cache lookup 110, aligned copies 118.7. With images and 262K context it runs at 105.6.">
-
-## Read next
-
-- [SETUP.md](SETUP.md): every platform, settings, connecting apps, troubleshooting.
-- [AGENT_START_HERE.md](AGENT_START_HERE.md): point your AI coding agent here and it can set things up and help you.
-- [docs/how-it-works.md](docs/how-it-works.md): the memory layout, the boot sequence and every patch.
-
-## Credits
-
-Built on DeepSeek V4.1 Flash by DeepSeek, the GSQ-RCO GGUF by ISTA-DASLab, uncensored tensors by AtomicChat, the DSpark draft GGUF by unsloth, llama.cpp by ggml-org and Google's Colab CLI. The model files come straight from their Hugging Face pages, under their licenses.
-
-Uncensored means the model refuses less often. What you do with it is up to you.
-
-## What's next
-
-DeepSeek V4.1 Flash is the first model. More models are planned, each tuned for Colab the same way, so that this repo becomes a hub: pick a model at the start, run `up`, and get fast inference from the same optimized kernels and memory layout.
+本仓库基于 leonxger 的项目，使用 DeepSeek、ISTA-DASLab、AtomicChat、unsloth、ggml-org 和 Google Colab CLI 提供的模型与工具。[上游仓库](https://github.com/leonxger/deepseek-colab) · [许可证](LICENSE)

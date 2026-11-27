@@ -43,8 +43,8 @@ app --HTTP--> llm.py on 127.0.0.1:18080 --SSH tunnel (colab ssh --proxy-mode)-->
 ## Helping a user from zero
 
 1. Check the prerequisites: `python3 --version` (3.9+; on Windows `python --version`), `ssh -V`.
-2. Ask the user to run `python3 llm.py setup` in their terminal. It installs `google-colab-cli==0.7.5` via uv or pipx and starts the login.
-3. With their OK, run `python3 llm.py up`. Wait about 4 minutes; progress lines start with `vm`.
+2. Ask the user to run `python3 llm.py setup` in their terminal. It offers `google-colab-cli==0.8.0` if the CLI is missing. OAuth2 uses the OS keyring on 0.8.0, and `LLM_COLAB_AUTH=adc` uses existing Application Default Credentials.
+3. With their OK, run `python3 llm.py up`. Typical startup takes about 4 minutes when a G4 is available. Allocation shows a countdown.
 4. Hand over the printed base URL and key, and configure their app:
    - opencode: `python3 llm.py opencode [project folder]`, or merge the `provider` block of `state/opencode.json` into their config.
    - OpenAI SDK, curl or any "OpenAI-compatible" provider: base URL `http://127.0.0.1:18080/v1`, key from `state/api_key`.
@@ -57,8 +57,10 @@ Start with `python3 llm.py status`, then `python3 llm.py logs`. The VM timeline 
 
 | Symptom | Likely cause | What to do |
 | --- | --- | --- |
-| `no G4 GPU from Colab` | no free G4, or no compute units | retry in a few minutes; check the balance |
-| `cannot read your balance` | Colab login expired | user runs `python3 llm.py setup` |
+| `G4 allocation timed out` | Colab did not finish allocating within `LLM_ALLOC_TIMEOUT` (180 seconds by default) | retry later or allow more time with `LLM_ALLOC_TIMEOUT` |
+| `no G4 GPU from Colab` | the Colab CLI returned an error | check the message for capacity, quota or connection details |
+| `cannot read your balance` | Colab usage or credentials are unavailable | user runs `python3 llm.py setup` |
+| `Cannot verify Colab sessions` | the CLI could not confirm the session list | check the connection and run `colab sessions` using the same auth mode |
 | `llama.cpp build FAILED` | build error on the VM | `logs`; retry `up` once; if it repeats, report it with the log |
 | `backbone FAILED`, `engram FAILED`, `draft FAILED` | Hugging Face download failed or was rate-limited | retry; if it repeats, set `HF_TOKEN` to the user's token |
 | `GUARD: ... MiB RAM available` | VM RAM ran short while loading | retry; then `up --fast` |
@@ -67,7 +69,7 @@ Start with `python3 llm.py status`, then `python3 llm.py logs`. The VM timeline 
 | port in use | another program on 18080 | `LLM_PORT=18081` |
 | endpoint dead but the VM may still run | crash or reboot of the user's computer | `python3 llm.py down`; it adopts and stops the session |
 
-Settings are environment variables (`LLM_IDLE_MIN`, `LLM_MAX_HOURS`, `LLM_PORT`, `LLM_IMAGES`, `LLM_CONTEXT`, `LLM_PROFILE`, `LLM_BIND`, `HF_TOKEN`, `UNCENSOR`, `DRAFT`, `LLM_MIN_BALANCE`). The full table is in `SETUP.md`. They take effect when the background endpoint starts, so run `down` first.
+Settings are environment variables. Use `LLM_LANG=zh` for Simplified Chinese, `LLM_LANG=en` for English and `LLM_ALLOC_TIMEOUT` for the allocation wait. The full table is in `SETUP.md`. They take effect when the background endpoint starts, so run `down` first.
 
 ## Facts you can quote
 

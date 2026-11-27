@@ -51,6 +51,10 @@ def kill_vm(name):
 
 def main():
     a = sys.argv[1:]
+    expected_auth = os.environ.get('FAKE_COLAB_AUTH')
+    if expected_auth and a[:2] != ['--auth', expected_auth]:
+        print('[colab] Unexpected auth configuration.', file=sys.stderr)
+        return 2
     if a[:1] == ['--auth']:
         a = a[2:]
     note('calls.log', {'argv': a})
@@ -65,11 +69,17 @@ def main():
         print('Current balance: %s compute units\nUsage rate: %.2f/hr\nActive assignments: %d'
               % (os.environ.get('FAKE_BALANCE', '300.00'), 6.5 * len(s), len(s)))
     elif cmd == 'sessions':
+        if os.path.exists(os.path.join(D, 'sessions-fail')):
+            print('[colab] Connection failed.', file=sys.stderr)
+            return 1
         if not s:
             print('[colab] No active sessions found on server.')
         for n in s:
             print('[%s] fake-endpoint-%s | Hardware: NVIDIA G4 | Shape: Standard | Variant: GPU' % (n, n))
     elif cmd == 'new':
+        if os.environ.get('FAKE_ALLOC_REFUSED'):
+            print('[colab] Allocation refused (precondition failed).', file=sys.stderr)
+            return 1
         if name in s:
             print('[colab] Session %s already exists.' % name)
             return 1
@@ -77,6 +87,7 @@ def main():
         os.makedirs(os.path.join(vm(name), 'root'), exist_ok=True)
         s[name] = {'created': time.time(), 'gpu': rest[rest.index('--gpu') + 1] if '--gpu' in rest else None}
         save(s)
+        time.sleep(float(os.environ.get('FAKE_ALLOC_S', '0')))
         print("[colab] Creating session '%s'...\n[colab] Session READY." % name)
     elif cmd == 'upload':
         if name not in s:

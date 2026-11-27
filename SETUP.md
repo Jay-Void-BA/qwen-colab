@@ -7,7 +7,7 @@ Everything beyond the quick start: each platform, the commands, connecting apps,
 - **Google AI Pro or Colab Pro.** Google AI Pro includes 200 Colab compute units every month, Colab Pro 100. The script uses Colab's G4 GPU (96 GB of VRAM, 190 GB of RAM) at about 9 units per hour, so that is about 22 or 11 GPU hours a month. Pay-as-you-go units work too.
 - **Python 3.9 or newer.** `llm.py` uses only the standard library.
 - **An OpenSSH client** (`ssh`, `ssh-keygen`). It's built into macOS, Windows 10/11 and most Linux desktops.
-- **Google's Colab CLI** (`google-colab-cli` 0.7.5). `llm.py` offers to install it on the first run, using [uv](https://docs.astral.sh/uv/) or pipx.
+- **Google's Colab CLI** (`google-colab-cli` 0.8.0). `llm.py` uses an installed `colab` or offers to install 0.8.0 with uv or pipx. The Colab CLI package requires Python 3.12 or newer. [uv](https://docs.astral.sh/uv/)
 
 Nothing heavy runs on your machine. The model, the downloads and the build all happen on the Colab VM.
 
@@ -16,21 +16,21 @@ Nothing heavy runs on your machine. The model, the downloads and the build all h
 ### Linux
 ```bash
 sudo apt install -y python3 git openssh-client curl    # Debian/Ubuntu; Fedora: sudo dnf install python3 git openssh-clients curl
-git clone https://github.com/leonxger/deepseek-colab.git deepseek-colab && cd deepseek-colab
+git clone https://github.com/Jay-Void-BA/deepseek-colab.git deepseek-colab && cd deepseek-colab
 python3 llm.py up
 ```
 
 ### macOS
 Python 3 comes from [python.org](https://www.python.org/downloads/) or `brew install python`. git comes with the Xcode command line tools (`xcode-select --install`).
 ```bash
-git clone https://github.com/leonxger/deepseek-colab.git deepseek-colab && cd deepseek-colab
+git clone https://github.com/Jay-Void-BA/deepseek-colab.git deepseek-colab && cd deepseek-colab
 python3 llm.py up
 ```
 
 ### Windows
 Python comes from [python.org](https://www.python.org/downloads/) (or Anaconda), git from [git-scm.com](https://git-scm.com/download/win). The OpenSSH client is built into Windows 10 and 11. In PowerShell or cmd:
 ```powershell
-git clone https://github.com/leonxger/deepseek-colab.git deepseek-colab
+git clone https://github.com/Jay-Void-BA/deepseek-colab.git deepseek-colab
 cd deepseek-colab
 python llm.py up
 ```
@@ -40,12 +40,14 @@ Use `python3` or `py -3` instead of `python` if that is how your Python is calle
 `python3 llm.py up` does this, once:
 
 1. Checks for `ssh` and `ssh-keygen`.
-2. Offers to install the Colab CLI (`uv tool install google-colab-cli==0.7.5`, installing uv first if needed). Answer `y`, or set `LLM_YES=1` to skip the question.
-3. Starts the Google login. Open the printed link, sign in with the account that holds your Colab plan, and paste the code back into the terminal. The token is cached in `~/.config/colab-cli/`.
+2. Offers to install the Colab CLI with `uv tool install --python 3.12 google-colab-cli==0.8.0` when it is missing. Answer `y`, or set `LLM_YES=1` to skip the question.
+3. Starts the Google login. Open the printed link, sign in with the account that holds your Colab plan, and paste the code into the terminal. Colab CLI 0.8.0 saves the token in the OS keyring. Unlock the keyring if prompted.
 4. Creates `state/api_key` (your endpoint's key), `state/id_ed25519` (the key for the SSH tunnel to the VM) and `state/opencode.json`.
 5. Asks for your defaults (see [Settings](#settings)). Enter keeps the suggested value.
 
 From then on, `up` shows your settings in one line: Enter starts, `c` changes them. `python3 llm.py setup` does steps 1-4 without starting anything.
+
+Set `LLM_COLAB_AUTH=adc` if Application Default Credentials with the Colab scope are already configured. This mode uses those credentials for setup, allocation, cleanup and the SSH tunnel. [Colab CLI authentication](https://github.com/googlecolab/google-colab-cli/blob/v0.8.0/docs/04_automation_and_utility.md)
 
 ## Commands
 
@@ -67,9 +69,9 @@ To switch image input or context, run `down`, then `up` (or `up --fast`).
 
 ## What happens on `up`
 
-About 4 minutes from the command to the first answer:
+When a G4 is available, the first answer usually takes about 4 minutes from `up`.
 
-1. Colab allocates a G4 VM (a few seconds when one is free).
+1. Colab allocates a G4 VM. The terminal shows the time left for allocation, which defaults to 3 minutes.
 2. `llm.py` uploads `vm/` and your API key, and starts `vm/boot.sh` there.
 3. In parallel, the VM downloads the model from Hugging Face (138 GB of weights, 8 GB draft model, 1 GB image encoder, at about 3.5 GB/s), fetches AtomicChat's 82 uncensored tensors, and builds llama.cpp with the patches in `vm/patches/`.
 4. The server loads. Weights already copied to the GPU are freed from RAM, the cold experts are pinned for fast copies, and the 110.6 GB Engram table streams in.
@@ -133,6 +135,10 @@ Without a terminal (scripts, agents) nothing is asked and the saved values or de
 | `LLM_IDLE_MIN` | saved idle stop | minutes without requests before the GPU stops |
 | `LLM_MAX_HOURS` | saved hard stop | hard stop after this many hours |
 | `LLM_MIN_BALANCE` | 5 | refuse to start below this many compute units |
+| `LLM_ALLOC_TIMEOUT` | 180 | seconds to wait for G4 allocation (1–600). Restart the local endpoint to apply changes. |
+| `LLM_LANG` | system locale | `zh` for Simplified Chinese or `en` for English. Restart the local endpoint to change its progress messages. |
+| `LLM_COLAB_AUTH` | oauth2 | `oauth2` for Colab sign-in using the OS keyring on 0.8.0, or `adc` for configured Application Default Credentials |
+| `LLM_COLAB` | `colab` on PATH | path to an installed Colab CLI executable |
 | `LLM_IMAGES` | saved | `1` image input on, `0` off |
 | `LLM_CONTEXT` | saved | tokens per request, 4096-262144, or 32K, 64K, 131K, 262K |
 | `LLM_PROFILE` | unset | presets: `default` (images, 262K) or `fast` (text only, 131K, same as `--fast`) |
@@ -156,8 +162,11 @@ Without a terminal (scripts, agents) nothing is asked and the saved values or de
 
 | You see | Why | Fix |
 | --- | --- | --- |
-| `no G4 GPU from Colab` | no G4 free right now, or the plan has no compute units | wait a few minutes and retry; check the balance with `status` |
-| `the Colab CLI cannot read your balance` | Google login expired | `python3 llm.py setup` |
+| `G4 allocation timed out` | Colab did not finish allocating within `LLM_ALLOC_TIMEOUT` | retry later or allow more time, for example `LLM_ALLOC_TIMEOUT=300 python3 llm.py up` |
+| `no G4 GPU from Colab` | the Colab CLI returned an error | check the message for capacity, quota or connection details |
+| `The Colab CLI cannot read your balance` | Colab usage or credentials are unavailable | `python3 llm.py setup` shows the Colab CLI result |
+| `Cannot verify Colab sessions` | the CLI could not confirm the active session list | check the connection and run `colab sessions` using the same auth mode |
+| `Colab OAuth2 needs an OS keyring` | Colab CLI 0.8.0 needs a keyring to store the OAuth token | set up or unlock your OS keyring, or use ADC with the Colab scope |
 | `boot failed on VM: ... FAILED` | a download or the build failed on the VM | `python3 llm.py logs` shows the step; `up` again usually works |
 | `GUARD: ... RAM available` | the VM ran short of RAM while loading | `up` again; if it repeats, use `--fast` |
 | `cannot serve on 127.0.0.1:18080` | another program uses the port | `LLM_PORT=18081 python3 llm.py up` |

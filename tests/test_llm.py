@@ -17,6 +17,7 @@ def clean_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith(('LLM_', 'FAKE_')) and k not in ('HF_TOKEN', 'CTX', 'MMPROJ')}
     env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep) if '.local/bin' not in p)
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['LLM_LANG'] = 'en'
     return env
 
 
@@ -226,6 +227,27 @@ class Case:
 
 
 class ProxyTests(unittest.TestCase):
+    def test_allocation_timeout_reports_progress_and_stops_session(self):
+        c = Case(self, LLM_ALLOC_TIMEOUT='3', FAKE_ALLOC_S='20')
+        c.serve()
+        r = c.req(path='/_llm/up', body={}, timeout=10)
+        self.assertRegex(r.raw, rb'wait \d+ allocating a G4 GPU \(\d+:\d{2} left\)')
+        self.assertIn(b'FAILED G4 allocation timed out after 3 s', r.raw)
+        self.assertEqual(len(c.calls('new')), 1)
+        self.assertEqual(c.calls('upload'), [])
+        c.wait(lambda: c.session_json() is None, 10)
+        self.assertEqual(len(c.calls('stop')), 1)
+        c.assert_all_stopped(self)
+
+    def test_allocation_refusal_reports_cli_error_without_retrying(self):
+        c = Case(self, FAKE_ALLOC_REFUSED='1')
+        c.serve()
+        r = c.req()
+        self.assertEqual(r.status, 503)
+        self.assertIn('Allocation refused (precondition failed)', json.loads(r.raw)['error']['message'])
+        self.assertEqual(len(c.calls('new')), 1)
+        self.assertEqual(c.calls('upload'), [])
+
     def test_01_stream_first_request(self):
         c = Case(self, FAKE_BOOT_S='6')
         c.serve()
@@ -379,13 +401,13 @@ class ProxyTests(unittest.TestCase):
 
     def test_07b_opencode_launcher(self):
         c = Case(self)
-        self.assertIn('not running', c.llm('opencode').stderr)
         fake = os.path.join(c.dir, 'bin')
         os.makedirs(fake)
         with open(os.path.join(fake, 'opencode'), 'w') as f:
             f.write('#!/bin/sh\necho "config=$OPENCODE_CONFIG args=$*"\n')
         os.chmod(os.path.join(fake, 'opencode'), 0o755)
         c.env['PATH'] = fake + os.pathsep + c.env['PATH']
+        self.assertIn('not running', c.llm('opencode').stderr)
         self.assertEqual(c.llm('up', '--fast').returncode, 0)
         r = c.llm('opencode', '/some/project')
         self.assertEqual(r.stdout.strip(), 'config=%s args=/some/project' % os.path.join(c.state, 'opencode.json'))
@@ -511,6 +533,51 @@ class ProxyTests(unittest.TestCase):
         self.assertIsNone(c.session_json())
         c.assert_all_stopped(self)
         self.assertFalse(os.path.exists(os.path.join(c.state, 'serve.lock')))
+
+    def test_chinese_commands_and_adc_through_restart(self):
+        c = Case(self, LLM_LANG='zh', LLM_COLAB_AUTH='adc', FAKE_COLAB_AUTH='adc')
+        self.assertIn('用法', c.llm('--help').stdout)
+        r = c.llm('up')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for label in ('正在启动 Colab G4 GPU', 'G4 GPU 分配完成', '预热完成', '端点地址', 'API 密钥'):
+            self.assertIn(label, r.stdout)
+        usage_calls = c.calls('usage')
+        r = c.llm('up')
+        self.assertIn('GPU 正在运行', r.stdout)
+        self.assertEqual(c.calls('usage'), usage_calls)
+        self.assertEqual(len(c.calls('new')), 1)
+        self.assertIn('已就绪', c.llm('status').stdout)
+        self.assertIn('已停止', c.llm('down').stdout)
+        c.assert_all_stopped(self)
+
+    def test_session_list_failure_blocks_allocation(self):
+        c = Case(self)
+        c.serve()
+        with open(os.path.join(c.fake, 'sessions-fail'), 'w'):
+            pass
+        r = c.req()
+        self.assertEqual(r.status, 503)
+        self.assertIn('Cannot verify Colab sessions', json.loads(r.raw)['error']['message'])
+        self.assertEqual(c.calls('new'), [])
+        self.assertEqual(c.calls('stop'), [])
+
+    def test_stop_keeps_session_metadata_until_colab_confirms(self):
+        c = Case(self)
+        c.serve()
+        self.assertEqual(c.req().status, 200)
+        fail = os.path.join(c.fake, 'sessions-fail')
+        with open(fail, 'w'):
+            pass
+        r = c.llm('down')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('may still be running', r.stderr)
+        self.assertTrue(c.session_json()['stopping'])
+        self.assertIn(c.name, c.sessions())
+        os.remove(fail)
+        r = c.llm('down')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIsNone(c.session_json())
+        c.assert_all_stopped(self)
 
 
 class UnitTests(unittest.TestCase):

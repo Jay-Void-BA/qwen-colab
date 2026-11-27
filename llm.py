@@ -4,8 +4,8 @@ import sys
 
 if sys.version_info < (3, 9):
     sys.exit('llm.py needs Python 3.9 or newer (this is %d.%d)' % sys.version_info[:2])
-import hmac, http.client, io, json, os, re, secrets, shlex, shutil, signal, socket, socketserver, subprocess, tarfile
-import threading, time
+import hmac, http.client, io, json, locale, math, os, re, secrets, shlex, shutil, signal, socket, socketserver, subprocess, tarfile
+import threading, time, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 USAGE = '''usage: python3 llm.py COMMAND [--fast]
@@ -21,9 +21,35 @@ USAGE = '''usage: python3 llm.py COMMAND [--fast]
   serve         run the endpoint in the foreground (Ctrl+C stops the GPU too)
   --fast        this run only: text only, 131K context, the faster layout (118.7 instead of 105.6 tok/s)
 env: LLM_PORT (18080) LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5) LLM_IMAGES (0|1) LLM_CONTEXT (4096-262144)
-     LLM_PROFILE (default|fast presets) LLM_BIND (127.0.0.1)
+     LLM_PROFILE (default|fast presets) LLM_BIND (127.0.0.1) LLM_ALLOC_TIMEOUT (180 seconds)
      HF_TOKEN (optional Hugging Face token for the downloads) LLM_YES=1 (answer yes to install prompts) LLM_BOOT_ENV ("K=V ...")
-     LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR; tests: LLM_SSH_CMD LLM_TUNNEL_PORT LLM_POLL_S'''
+     LLM_LANG (en|zh) LLM_COLAB_AUTH (oauth2|adc) LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR
+     tests: LLM_SSH_CMD LLM_TUNNEL_PORT LLM_POLL_S'''
+
+USAGE_ZH = '''用法  python3 llm.py 命令 [--fast]
+  up            首次配置、启动 GPU 并显示端点、API 密钥和模型
+  down          停止 GPU 和本地后台端点
+  status        查看端点状态、Colab 余额和会话
+  watch         实时查看 GPU、空闲倒计时和用量
+  settings      修改图像输入、上下文、推理强度和自动停止等默认设置
+  ask 文本       提问并流式显示回答（--max 使用最高推理强度）
+  opencode ...  启动已经配置好端点的 opencode，并传递参数
+  logs          查看本地日志、GPU 启动进度和服务日志
+  setup         安装并登录 Colab CLI
+  serve         在前台运行端点（Ctrl+C 停止 GPU）
+  --fast        本次使用纯文本、131K 上下文的快速配置
+环境变量  LLM_LANG (zh|en) LLM_ALLOC_TIMEOUT (默认 180 秒) LLM_COLAB_AUTH (oauth2|adc)
+          LLM_PORT (18080) LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5)
+          LLM_IMAGES (0|1) LLM_CONTEXT (4096-262144) LLM_PROFILE (default|fast) LLM_BIND (127.0.0.1)
+          HF_TOKEN LLM_YES LLM_BOOT_ENV LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR'''
+
+LANGUAGE = (os.environ.get('LLM_LANG') or os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
+            or os.environ.get('LANG') or locale.getlocale()[0] or '').lower()
+CHINESE = LANGUAGE.startswith(('zh', 'chinese'))
+
+
+def tr(english, chinese):
+    return chinese if CHINESE else english
 
 IS_WIN = os.name == 'nt'
 ROOT = os.path.dirname(os.path.realpath(__file__))
@@ -57,7 +83,9 @@ TUNNEL_PORT = int(os.environ.get('LLM_TUNNEL_PORT', '0'))
 POLL_S = float(os.environ.get('LLM_POLL_S', '15'))
 HEALTH_S = min(1.0, POLL_S)
 BOOT_TIMEOUT, FAIL_COOLDOWN, KEEPALIVE_S, MAX_BODY, UPSTREAM_TIMEOUT = 1500, 60, 5, 64 << 20, 3600
-COLAB_CLI = 'google-colab-cli==0.7.5'
+COLAB_CLI = 'google-colab-cli==0.8.0'
+COLAB_AUTH = os.environ.get('LLM_COLAB_AUTH', 'oauth2').lower()
+COLAB_CHECK_TIMEOUT = 45
 G4_CU_PER_HOUR = 8.9
 # the two GPU memory layouts measured on the G4: 'default' fits images and 262K per request, 'fast' text only up to 131K
 LAYOUTS = {'default': {'UBATCH': '2048', 'MOE_CACHE_MIB': '70430', 'DYN': '110', 'DMA': '0', 'SPEED': '105.6'},
@@ -70,17 +98,19 @@ CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
 CHILD_ENV = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
 HOP = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
        'content-length', 'host', 'accept-encoding', 'expect', 'server', 'date'}
-STEPS = (('encoder', r'image encoder fetched', 'image encoder downloaded (1 GB)'),
-         ('patch', r'uncensor patch fetched', 'uncensored tensors downloaded (1.7 GB)'),
-         ('draft', r'draft fetched', 'draft model downloaded (8 GB)'),
-         ('model', r'backbone fetched', 'model downloaded (138 GB)'),
-         ('build', r'llama\.cpp built', 'llama.cpp built'),
-         ('loaded', r'healthy', 'model loaded onto the GPU'),
-         ('pinned', r'pin: ', 'RAM freed, cold experts pinned'),
-         ('engram', r'engram done', 'Engram table loaded (110 GB)'),
-         ('warm', r'first token', 'warmup answer done'))
-LATER = (('loaded', 'loading the model onto the GPU'), ('pinned', 'freeing RAM and pinning experts'),
-         ('engram', 'loading the Engram table (110 GB)'), ('warm', 'warming up'))
+STEPS = (('encoder', r'image encoder fetched', tr('image encoder downloaded (1 GB)', '已下载图像编码器（1 GB）')),
+         ('patch', r'uncensor patch fetched', tr('uncensored tensors downloaded (1.7 GB)', '已下载无审查版张量（1.7 GB）')),
+         ('draft', r'draft fetched', tr('draft model downloaded (8 GB)', '已下载草稿模型（8 GB）')),
+         ('model', r'backbone fetched', tr('model downloaded (138 GB)', '已下载主模型（138 GB）')),
+         ('build', r'llama\.cpp built', tr('llama.cpp built', 'llama.cpp 构建完成')),
+         ('loaded', r'healthy', tr('model loaded onto the GPU', '模型已加载至 GPU')),
+         ('pinned', r'pin: ', tr('RAM freed, cold experts pinned', '已释放内存并锁定冷专家权重')),
+         ('engram', r'engram done', tr('Engram table loaded (110 GB)', 'Engram 表加载完成（110 GB）')),
+         ('warm', r'first token', tr('warmup answer done', '预热完成')))
+LATER = (('loaded', tr('loading the model onto the GPU', '正在将模型加载至 GPU')),
+         ('pinned', tr('freeing RAM and pinning experts', '正在释放内存并锁定专家权重')),
+         ('engram', tr('loading the Engram table (110 GB)', '正在加载 Engram 表（110 GB）')),
+         ('warm', tr('warming up', '正在预热')))
 ECHO, TTY, COLOR = [True], [False], [False]
 _log_lock = threading.Lock()
 _cache = {}
@@ -119,11 +149,11 @@ def mmss(seconds):
 
 
 def units(cu):
-    return 'about %s compute units' % ('%.2f' % cu if cu < 1 else '%.1f' % cu)
+    return tr('about %s compute units', '约 %s 计算单元') % ('%.2f' % cu if cu < 1 else '%.1f' % cu)
 
 
 def minutes(n):
-    return '%g minute%s' % (n, '' if n == 1 else 's')
+    return '%g 分钟' % n if CHINESE else '%g minute%s' % (n, '' if n == 1 else 's')
 
 
 def cli():
@@ -153,11 +183,21 @@ class Live:
         """Draws (text, styles) parts; a line wider than the terminal is cut and drawn without colors."""
         if not TTY[0]:
             return
-        cols, plain = shutil.get_terminal_size((80, 24)).columns - 1, ''.join(t for t, styles in parts)
+        cols = shutil.get_terminal_size((80, 24)).columns - 1
+        plain = ''.join(t for t, styles in parts)
+        width = 0
+        for i, ch in enumerate(plain):
+            cells = 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in ('F', 'W') else 1
+            if width + cells > cols:
+                rendered = plain[:i]
+                break
+            width += cells
+        else:
+            rendered = ''.join(paint(t, *styles) for t, styles in parts)
         self.clear()
-        sys.stdout.write(plain[:cols] if len(plain) > cols else ''.join(paint(t, *styles) for t, styles in parts))
+        sys.stdout.write(rendered)
         sys.stdout.flush()
-        self.width = min(len(plain), cols)
+        self.width = width
 
     def show(self, when, text):
         spin = glyph('⣾⣽⣻⢿⡿⣟⣯⣷', '|/-\\')
@@ -195,9 +235,11 @@ def find_tool(name):
 
 def colab_cmd():
     if os.environ.get('LLM_COLAB'):
-        return split_cmd(os.environ['LLM_COLAB']) + ['--auth', 'oauth2']
-    exe = shutil.which('colab') or os.path.join(os.path.expanduser('~'), '.local', 'bin', 'colab.exe' if IS_WIN else 'colab')
-    return [exe, '--auth', 'oauth2']
+        cmd = split_cmd(os.environ['LLM_COLAB'])
+    else:
+        exe = shutil.which('colab') or os.path.join(os.path.expanduser('~'), '.local', 'bin', 'colab.exe' if IS_WIN else 'colab')
+        cmd = [exe]
+    return cmd + ['--auth', COLAB_AUTH]
 
 
 def context_value(text):
@@ -218,12 +260,15 @@ def choice():
     preset = os.environ.get('LLM_PROFILE')
     if preset:
         if preset not in LAYOUTS:
-            sys.exit('unknown LLM_PROFILE %r (use default or fast)' % preset)
+            sys.exit(tr('unknown LLM_PROFILE %r (use default or fast)', '无法识别 LLM_PROFILE %r，请使用 default 或 fast') % preset)
         images, context = (True, 262144) if preset == 'default' else (False, 131072)
     if os.environ.get('LLM_IMAGES'):
         images = os.environ['LLM_IMAGES'] == '1'
     if os.environ.get('LLM_CONTEXT'):
-        context = context_value(os.environ['LLM_CONTEXT']) or sys.exit('LLM_CONTEXT must be 4096-262144 tokens, or 32K, 64K, 131K, 262K')
+        context = context_value(os.environ['LLM_CONTEXT'])
+        if not context:
+            sys.exit(tr('LLM_CONTEXT must be 4096-262144 tokens, or 32K, 64K, 131K, 262K',
+                        'LLM_CONTEXT 可设为 4096–262144 个 token，或 32K、64K、131K、262K'))
     return images, context
 
 
@@ -232,7 +277,8 @@ def layout(images, context):
 
 
 def describe(images, context):
-    return '%s context · image input %s' % (short_context(context), 'on' if images else 'off')
+    return tr('%s context · image input %s', '%s 上下文 · 图像输入%s') % (
+        short_context(context), tr('on', '开启') if images else tr('off', '关闭'))
 
 
 def model_efforts():
@@ -318,22 +364,40 @@ def colab(args, timeout=120, input=None):
     return run(COLAB + args, timeout, input)
 
 
+def colab_error(rc, out):
+    lines = (line.strip(' │') for line in reversed(out.splitlines()))
+    detail = next((line for line in lines if line and not line.startswith(('╭', '╰'))), '')
+    return redact(detail)[:300] or tr('Colab CLI exited with code %d', 'Colab CLI 退出，状态码 %d') % rc
+
+
 def vmx(cmd, timeout=100):
     code = ('import subprocess\nr = subprocess.run(%s, shell=True, capture_output=True, text=True, timeout=%d)\n'
             'print(r.stdout[-20000:] + r.stderr[-4000:])\n') % (json.dumps(cmd), timeout)
     return colab(['exec', '-s', NAME, '--timeout', str(timeout + 20)], timeout + 40, code)
 
 
-def usage():
-    rc, out = colab(['usage'], 90)
-    bal = re.search(r'balance: ([0-9.]+)', out)
-    rate = re.search(r'rate: ([0-9.]+)', out)
+def parse_usage(out):
+    bal = re.search(r'(?m)^Current balance: (-?\d+(?:\.\d+)?) compute units', out)
+    rate = re.search(r'(?m)^Usage rate: (\d+(?:\.\d+)?)/hr', out)
     return (float(bal.group(1)) if bal else None), (float(rate.group(1)) if rate else None)
 
 
+def usage():
+    rc, out = colab(['usage'], COLAB_CHECK_TIMEOUT)
+    return parse_usage(out) if rc == 0 else (None, None)
+
+
 def session_alive(name=NAME):
-    rc, out = colab(['sessions'], 90)
-    return ('[%s]' % name) in out
+    """Return None if the CLI could not verify the session list."""
+    rc, out = colab(['sessions'], COLAB_CHECK_TIMEOUT)
+    if rc or 'No valid default credentials found' in out:
+        return None
+    rows = [line for line in out.splitlines() if line.startswith('[') and ' | Hardware: ' in line]
+    if rows:
+        return any(line.startswith('[%s] ' % name) for line in rows)
+    if 'No active sessions found on server.' in out:
+        return False
+    return None
 
 
 def vm_timeline():
@@ -512,22 +576,25 @@ def cleanup_local(s):
 
 
 def stop_cloud(s, reason):
-    """Kills the tunnel, wipes secrets on the VM, stops it and logs the cost; returns True if it is still running."""
+    """Kill the tunnel, remove VM secrets and try to confirm the session stopped."""
     s = s or {'name': NAME}
     kill_rec(s.get('tunnel'))
-    if session_alive():
+    active = session_alive()
+    if active:
         vmx('rm -rf /content/secrets; echo CLEANED', 30)
         for attempt in range(3):
             colab(['stop', '-s', NAME], 120)
-            if not session_alive():
+            active = session_alive()
+            if active is not True:
                 break
             time.sleep(5)
-    still = session_alive()
-    bal, rate = usage()
+    still = active is not False
+    bal = usage()[0] if active is not None else None
     # Colab books usage minutes late, so the cost comes from the running time, not from the balance
     ran = time.time() - s['t0'] if s.get('t0') else None
     cu = ran / 3600 * G4_CU_PER_HOUR if ran is not None else None
-    log('down (%s): session %s, balance %s CU%s' % (reason, 'STILL ACTIVE, run: llm.py down' if still else 'stopped', bal,
+    status = {True: 'STILL ACTIVE', False: 'stopped', None: 'status unknown'}[active]
+    log('down (%s): session %s, balance %s CU%s' % (reason, status, bal,
                                                   ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''))
     _cache['stopped'] = (cu, ran)
     if still:
@@ -682,10 +749,11 @@ def watchdog(name, t0, deadline):
             kill_rec((s or {}).get('tunnel'))
             for k in range(3):
                 colab(['stop', '-s', name], 120)
-                if not session_alive(name):
+                active = session_alive(name)
+                if active is False:
                     break
                 time.sleep(5)
-            log('watchdog %s: session %s' % (name, 'STILL ACTIVE' if session_alive(name) else 'stopped'))
+            log('watchdog %s: session %s' % (name, {True: 'STILL ACTIVE', False: 'stopped', None: 'status unknown'}[active]))
             return
         time.sleep(max(0.2, min(poll, deadline - now)))
 
@@ -705,6 +773,7 @@ class Manager:
     def __init__(self):
         self.cond = threading.Condition()
         self.state, self.steps, self.attempt, self.errors, self.begun = 'off', [], 0, {}, 0.0
+        self.allocation_deadline = None
         self.fail_until, self.fail_msg, self.stop_reason = 0.0, '', None
         self.active, self.last_activity, self.served = 0, time.time(), 0
         self.tunnel, self.port, self.tunnel_ok, self.repairing = None, None, False, False
@@ -773,12 +842,13 @@ class Manager:
 
     def _begin(self, new):
         self.attempt += 1
+        self.allocation_deadline = None
         self.state, self.steps, self.stop_reason, self.no_tunnel, self.begun = 'starting', [], None, False, time.time()
         threading.Thread(target=self._run_start, args=(self.attempt, new), daemon=True).start()
 
     def _check_stop(self):
         if self.stop_reason:
-            raise StartError('start cancelled (%s)' % self.stop_reason)
+            raise StartError(tr('start cancelled (%s)', '启动已取消（%s）') % self.stop_reason)
 
     def _run_start(self, attempt, new):
         try:
@@ -786,23 +856,25 @@ class Manager:
         except StartError as e:
             ok, err = False, str(e)
         except Exception as e:
-            ok, err = False, 'internal error: %r' % e
+            ok, err = False, tr('internal error: %r', '内部错误。%r') % e
         with self.cond:
             if ok and not self.stop_reason:
                 self.state, self.tunnel_ok, self.last_activity = 'ready', True, time.time()
                 self.cond.notify_all()
                 return
             if ok:
-                err = 'start cancelled (%s)' % self.stop_reason
+                err = tr('start cancelled (%s)', '启动已取消（%s）') % self.stop_reason
             if err is None:
                 self.state = 'off'
                 self.cond.notify_all()
                 return
             self.errors[attempt], self.fail_msg, self.fail_until = err, err, time.time() + FAIL_COOLDOWN
-            self.state = 'stopping'
+            needs_stop = self.sess is not None or os.path.exists(SESSION)
+            self.state = 'stopping' if needs_stop else 'off'
             self.cond.notify_all()
         log('start failed: ' + err)
-        self._stop('start failed')
+        if needs_stop:
+            self._stop('start failed')
 
     def request_stop(self, reason, only_idle=False):
         with self.cond:
@@ -841,25 +913,33 @@ class Manager:
         """What the start is doing now, derived from the steps done so far."""
         done = {key for key, at, label in self.steps}
         if 'allocated' not in done:
-            return 'allocating a G4 GPU'
+            deadline = self.allocation_deadline
+            if deadline is None:
+                return tr('checking Colab session and balance', '正在检查 Colab 会话与余额')
+            return tr('allocating a G4 GPU (%s left)', '正在分配 G4 GPU（剩余 %s）') % mmss(math.ceil(deadline - time.monotonic()))
         if 'uploaded' not in done:
-            return 'uploading the boot files'
-        todo = [w for k, w in (('model', 'downloading the model'), ('build', 'building llama.cpp')) if k not in done]
+            return tr('uploading the boot files', '正在上传启动文件')
+        todo = [w for k, w in (('model', tr('downloading the model', '正在下载模型')),
+                              ('build', tr('building llama.cpp', '正在构建 llama.cpp'))) if k not in done]
         rest = [w for k, w in LATER if k not in done]
         todo = [] if len(rest) < len(LATER) else todo
-        return ' and '.join(todo) if todo else rest[0] if rest else 'opening the endpoint'
+        return tr(' and ', ' · ').join(todo) if todo else rest[0] if rest else tr('opening the endpoint', '正在开放端点')
 
     def _start(self, new):
         s = load_session()
-        if session_alive():
+        active = session_alive()
+        if active is None:
+            raise StartError(tr('Cannot verify Colab sessions. Check the connection and run colab sessions.',
+                                '无法查询 Colab 会话。请检查网络并运行 colab sessions。'))
+        if active:
             log('session %s is running, adopting it' % NAME)
             s = s or {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 't0': time.time(), 'stages': {}}
             s.pop('stopping', None)
             s['serve'] = me()
+            self.sess = s
             if not alive(s.get('watchdog')):
                 s['watchdog'] = spawn_watchdog(s['t0'])
             save_session(s)
-            self.sess = s
             self.steps += [('allocated', time.time(), None), ('uploaded', time.time(), None)]
             self._await_ready(s, adopted=True)
         elif not new:
@@ -875,21 +955,26 @@ class Manager:
         return True
 
     def _launch(self):
+        timeout = number(os.environ.get('LLM_ALLOC_TIMEOUT', '180'), 1, 600)
+        if timeout is None:
+            raise StartError(tr('LLM_ALLOC_TIMEOUT must be between 1 and 600 seconds', 'LLM_ALLOC_TIMEOUT 必须在 1 到 600 秒之间'))
         envs = boot_env()
         try:
             missing = missing_vm_files()
         except OSError as e:
-            raise StartError('cannot read vm/ (LLM_VM_DIR %s): %s' % (VM_DIR, e))
+            raise StartError(tr('cannot read vm/ (LLM_VM_DIR %s): %s', '无法读取 VM 目录（LLM_VM_DIR %s）。%s') % (VM_DIR, e))
         if missing:
-            raise StartError('vm/ is incomplete, missing: ' + ', '.join(missing))
+            raise StartError(tr('vm/ is incomplete, missing: ', 'VM 目录缺少文件。') + ', '.join(missing))
         for p in (KEY_FILE, SSH_KEY):
             if not os.path.exists(p):
-                raise StartError('missing %s; run: python3 llm.py setup' % p)
+                raise StartError(tr('missing %s; run: %s setup', '找不到 %s。请运行 %s setup。') % (p, cli()))
         bal, rate = usage()
         if bal is None:
-            raise StartError('the Colab CLI cannot read your balance (login expired?); run: python3 llm.py setup')
+            raise StartError(tr('The Colab CLI cannot read your balance. Run %s setup to check authentication.',
+                                'Colab CLI 无法读取余额。请运行 %s setup 检查登录状态。') % cli())
         if bal < MIN_BALANCE:
-            raise StartError('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f' % (bal, MIN_BALANCE))
+            raise StartError(tr('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f',
+                                'Colab 余额 %.2f 计算单元，低于 LLM_MIN_BALANCE（%.0f）') % (bal, MIN_BALANCE))
         self._check_stop()
         t0 = time.time()
         s = {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'balance_start': bal, 't0': t0, 'stages': {}, 'serve': me(),
@@ -899,17 +984,18 @@ class Manager:
         save_session(s)
         self.sess = s
         log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (describe(*choice()), bal, MAX_HOURS, IDLE_MIN))
-        for attempt in range(2):
-            rc, out = colab(['new', '-s', NAME, '--gpu', 'G4'], 300)
-            if rc == 0 and 'READY' in out:
-                break
-            log('allocation attempt %d failed: %s' % (attempt + 1, out.strip()[-300:]))
-            self._check_stop()
-        else:
-            raise StartError('no G4 GPU from Colab (none free, or the plan has no compute units for it): ' + out.strip()[-200:])
+        # The Colab CLI retries transient failures using the same assignment ID.
+        self.allocation_deadline = time.monotonic() + timeout
+        rc, out = colab(['new', '-s', NAME, '--gpu', 'G4'], timeout)
+        self._check_stop()
+        if rc == 124:
+            raise StartError(tr('G4 allocation timed out after %g s (LLM_ALLOC_TIMEOUT)',
+                                '等待 G4 分配超过 %g 秒（LLM_ALLOC_TIMEOUT）') % timeout)
+        if rc or 'READY' not in out:
+            raise StartError(tr('no G4 GPU from Colab. ', 'Colab G4 分配失败。') + colab_error(rc, out))
         self._stage(s, 'allocated', t0)
         log('G4 allocated after %.0f s' % s['stages']['allocated'])
-        self.steps.append(('allocated', time.time(), 'G4 GPU allocated'))
+        self.steps.append(('allocated', time.time(), tr('G4 GPU allocated', 'G4 GPU 分配完成')))
         bundle = os.path.join(STATE, 'bundle.tgz')
         try:
             build_bundle(bundle)
@@ -920,11 +1006,11 @@ class Manager:
             except OSError:
                 pass
         if rc != 0 or 'Upload failed' in out:
-            raise StartError('bundle upload failed: ' + out.strip()[-200:])
+            raise StartError(tr('bundle upload failed: ', '启动文件上传失败。') + colab_error(rc, out))
         self._check_stop()
         rc, out = vmx(boot_cmd(envs), 60)
         if 'BOOT_STARTED' not in out:
-            raise StartError('boot start failed: ' + out.strip()[-300:])
+            raise StartError(tr('boot start failed: ', 'VM 启动命令失败。') + colab_error(rc, out))
         self._stage(s, 'boot_started', t0)
         self.steps.append(('uploaded', time.time(), None))
         log('boot started on the GPU VM after %.0f s; ready in about 4 minutes' % s['stages']['boot_started'])
@@ -946,18 +1032,19 @@ class Manager:
                     log('vm timeline read failed (rc %d)' % rc, echo=False)
                 lines = [l for l in out.splitlines() if re.match(r'^\d+s ', l)]
                 if adopted and rc == 0 and not lines:
-                    raise StartError('running session %s has no boot timeline' % NAME)
+                    raise StartError(tr('running session %s has no boot timeline', '会话 %s 正在运行，但缺少启动日志') % NAME)
                 adopted, fails = False, (0 if rc == 0 else fails + 1)
-                if fails >= 5 and not session_alive():
-                    raise StartError('the VM disappeared during boot')
+                if fails >= 5 and session_alive() is False:
+                    raise StartError(tr('the VM disappeared during boot', 'VM 在启动时退出了'))
                 seen = self._take(lines, seen, base)
                 bad = [l for l in lines if re.search(r'FAILED|died|GUARD', l)]
                 if bad:
-                    raise StartError('boot failed on VM: ' + bad[0])
+                    raise StartError(tr('boot failed on VM: ', 'VM 启动失败。') + bad[0])
             if self.tunnel is None or self.tunnel.poll() is not None:
                 # never respawn the bridge for a session colab no longer lists: proxy-mode would create a new one
                 if spawns and (spawns >= 5 or not session_alive()):
-                    raise StartError('tunnel kept failing or the VM disappeared during boot')
+                    raise StartError(tr('tunnel kept failing or the VM disappeared during boot',
+                                        '启动时 SSH 隧道反复失败，或无法确认 VM 仍在运行'))
                 self._kill_tunnel()
                 self._spawn_tunnel(s)
                 spawns += 1
@@ -969,7 +1056,7 @@ class Manager:
                 return
             self._check_stop()
             time.sleep(HEALTH_S)
-        raise StartError('boot did not finish in %d min' % (BOOT_TIMEOUT // 60))
+        raise StartError(tr('boot did not finish in %d min', 'VM 启动超过 %d 分钟') % (BOOT_TIMEOUT // 60))
 
     def _take(self, lines, seen, base):
         """Logs the new timeline lines and records the known ones as steps, timed by the VM clock."""
@@ -1028,8 +1115,9 @@ class Manager:
         try:
             log('tunnel exited, checking the session')
             s = self.sess or load_session() or {'name': NAME}
-            reason = 'session gone'
-            if session_alive():
+            active = session_alive()
+            reason = 'session gone' if active is False else 'cannot verify the session'
+            if active:
                 reason = 'tunnel failed 3 times'
                 for attempt in range(3):
                     if self.state != 'ready':
@@ -1373,7 +1461,7 @@ class Handler(BaseHTTPRequestHandler):
                 opts = {}
             _cache.pop('stopped', None)
             mgr.request_stop('down')
-            still = mgr.wait_off(lambda n: say('wait %d stopping the GPU' % n), every=1)
+            still = mgr.wait_off(lambda n: say(tr('wait %d stopping the GPU', 'wait %d 正在停止 GPU') % n), every=1)
             cu, ran = _cache.pop('stopped', (None, None))
             say('STILL' if still else 'STOPPED %s %s' % (cu, ran))
             self.wfile.write(b'0\r\n\r\n')
@@ -1407,16 +1495,18 @@ def _interrupt(signum, frame):
 def serve(detached=False):
     ECHO[0] = not detached
     if not os.path.exists(KEY_FILE):
-        sys.exit('missing %s; run: python3 llm.py setup' % KEY_FILE)
+        sys.exit(tr('missing %s; run: %s setup', '找不到 %s。请运行 %s setup。') % (KEY_FILE, cli()))
     profile()
     held = take_lock({'port': PORT, 'detached': detached, 'choice': list(choice())})
     if held:
-        sys.exit('llm.py serve is already running (pid %s, port %s)' % (held.get('pid'), held.get('port')))
+        sys.exit(tr('llm.py serve is already running (pid %s, port %s)', 'llm.py serve 正在运行（PID %s，端口 %s）')
+                 % (held.get('pid'), held.get('port')))
     try:
         srv = Server((BIND, PORT), Handler)
     except OSError as e:
         release_lock()
-        sys.exit('cannot serve on %s:%d: %s (another program on this port? set LLM_PORT)' % (BIND, PORT, e))
+        sys.exit(tr('cannot serve on %s:%d: %s (another program on this port? set LLM_PORT)',
+                    '无法在 %s:%d 启动端点。%s。端口冲突时可设置 LLM_PORT。') % (BIND, PORT, e))
     srv.mgr = Manager()
     for sig in ('SIGTERM', 'SIGBREAK', 'SIGHUP'):
         if hasattr(signal, sig):
@@ -1473,7 +1563,8 @@ def confirm(question):
     if not (sys.stdin and sys.stdin.isatty()):
         return False
     try:
-        return input(question + ' [Y/n] ').strip().lower() in ('', 'y', 'yes')
+        answer = input(question + tr(' [Y/n] ', ' [Y/n，或 是/否] ')).strip().lower()
+        return answer == '' or yes_no(answer) is True
     except EOFError:
         return False
 
@@ -1506,24 +1597,26 @@ def pick(label, hint, default, parse, options=()):
         value = parse(text or str(default))
         if value is not None:
             return value
-        print('  %s%s' % (' ' * 12, paint('not valid, try again', 'red')))
+        print('  %s%s' % (' ' * 12, paint(tr('not valid, try again', '输入无效，请重试'), 'red')))
 
 
 def yes_no(text):
-    return {'y': True, 'yes': True, 'n': False, 'no': False}.get(text)
+    return {'y': True, 'yes': True, '是': True, 'n': False, 'no': False, '否': False}.get(text)
 
 
 def speed_note(images, context):
     """What the chosen pair runs at, and why a smaller context alone is not faster."""
-    note = 'about %s tok/s' % LAYOUTS[layout(images, context)]['SPEED']
+    note = tr('about %s tok/s', '约 %s token/秒') % LAYOUTS[layout(images, context)]['SPEED']
     if images:
-        return note + ' · smaller contexts work but are not faster'
-    return note + ('' if context <= 131072 else ' · text only up to 131K runs at %s tok/s' % LAYOUTS['fast']['SPEED'])
+        return note + tr(' · smaller contexts work but are not faster', ' · 图像模式使用同一套显存布局')
+    return note + ('' if context <= 131072 else tr(' · text only up to 131K runs at %s tok/s',
+                                                   ' · 131K 以下纯文本约 %s token/秒') % LAYOUTS['fast']['SPEED'])
 
 
 def settings_summary():
-    return ' · '.join((describe(*choice()), 'effort %s' % SETTINGS['effort'], 'idle stop %g min' % IDLE_MIN, 'hard stop %g h' % MAX_HOURS,
-                       'uncensored' if SETTINGS['uncensor'] else 'original model'))
+    return ' · '.join((describe(*choice()), tr('effort %s', '推理强度 %s') % SETTINGS['effort'],
+                       tr('idle stop %g min', '空闲 %g 分钟停止') % IDLE_MIN, tr('hard stop %g h', '最长 %g 小时') % MAX_HOURS,
+                       tr('uncensored', '无审查版模型') if SETTINGS['uncensor'] else tr('original model', '原始模型')))
 
 
 def choose_settings(force=False):
@@ -1532,36 +1625,42 @@ def choose_settings(force=False):
     if not (sys.stdin and sys.stdin.isatty()) or os.environ.get('LLM_YES') == '1':
         return
     if os.path.exists(SETTINGS_FILE) and not force:
-        print('%s  %s' % (paint('Settings', 'bold'), settings_summary()))
+        print('%s  %s' % (paint(tr('Settings', '设置'), 'bold'), settings_summary()))
         try:
-            answer = input('%s%s %s ' % (' ' * 10, paint('Enter starts, c changes them', 'dim'), paint(glyph('›', '>'), 'cyan')))
+            answer = input('%s%s %s ' % (' ' * 10, paint(tr('Enter starts, c changes them', '回车启动，输入 c 修改'), 'dim'),
+                                         paint(glyph('›', '>'), 'cyan')))
         except EOFError:
             answer = ''
         print()
-        if answer.strip().lower() not in ('c', 'change'):
+        if answer.strip().lower() not in ('c', 'change', '修改'):
             return
-    print('%s  %s\n' % (paint('Settings', 'bold'), paint('Enter keeps the value in brackets', 'dim')))
+    print('%s  %s\n' % (paint(tr('Settings', '设置'), 'bold'), paint(tr('Enter keeps the value in brackets', '回车保留方括号中的值'), 'dim')))
     old, new = SETTINGS, dict(SETTINGS)
-    new['images'] = pick('Images', 'image input, y or n', 'y' if old['images'] else 'n', yes_no)
-    new['context'] = pick('Context', '32K, 64K, 131K or 262K', short_context(context_value(old['context']) or 262144), context_value)
+    new['images'] = pick(tr('Images', '图像'), tr('image input, y or n', '开启图像输入？是/否'), 'y' if old['images'] else 'n', yes_no)
+    new['context'] = pick(tr('Context', '上下文'), tr('32K, 64K, 131K or 262K', '32K、64K、131K 或 262K'),
+                          short_context(context_value(old['context']) or 262144), context_value)
     print('  %s%s' % (' ' * 12, paint(speed_note(new['images'], new['context']), 'dim')))
-    new['effort'] = pick('Effort', 'ds41: 1-100, low, high, max', old['effort'], effort_value)
-    new['idle_min'] = pick('Idle stop', 'minutes, 1-120', old['idle_min'], lambda t: number(t, 1, 120))
-    new['max_hours'] = pick('Hard stop', 'hours, 1-24', old['max_hours'], lambda t: number(t, 1, 24))
-    new['uncensor'] = pick('Model', 'y uncensored, n original', 'y' if old['uncensor'] else 'n', yes_no)
+    new['effort'] = pick(tr('Effort', '推理强度'), tr('ds41: 1-100, low, high, max', 'ds41 可用 1–100、low、high、max'),
+                         old['effort'], effort_value)
+    new['idle_min'] = pick(tr('Idle stop', '空闲停止'), tr('minutes, 1-120', '分钟数，1–120'), old['idle_min'], lambda t: number(t, 1, 120))
+    new['max_hours'] = pick(tr('Hard stop', '最长运行'), tr('hours, 1-24', '小时数，1–24'), old['max_hours'], lambda t: number(t, 1, 24))
+    new['uncensor'] = pick(tr('Model', '模型'), tr('y uncensored, n original', '输入是使用无审查版，输入否使用原始模型'),
+                           'y' if old['uncensor'] else 'n', yes_no)
     with open(SETTINGS_FILE, 'w') as f:
         json.dump(new, f, indent=2)
     SETTINGS.update(new)
     IDLE_MIN = float(os.environ.get('LLM_IDLE_MIN') or new['idle_min'])
     MAX_HOURS = float(os.environ.get('LLM_MAX_HOURS') or new['max_hours'])
-    print('\n  %s Saved%s\n' % (paint(glyph('✓', '+'), 'green'), paint(' · change them later: %s settings' % cli(), 'dim')))
+    print('\n  %s %s%s\n' % (paint(glyph('✓', '+'), 'green'), tr('Saved', '已保存'),
+                             paint(tr(' · change them later: %s settings', ' · 用 %s settings 修改') % cli(), 'dim')))
 
 
 def watch(port):
     """Live view until Ctrl+C: one status line with the idle countdown, plus a line for each start and stop."""
     if not TTY[0]:
         return
-    print(paint('\n  Ctrl+C closes this view; the endpoint keeps running.\n', 'dim'))
+    print(paint(tr('\n  Ctrl+C closes this view; the endpoint keeps running.\n',
+                   '\n  按 Ctrl+C 退出状态界面。端点继续在后台运行。\n'), 'dim'))
     live, prev, dots = Live(), None, (glyph('●', '*'), glyph('◌', '~'), glyph('○', 'o'))
     try:
         while True:
@@ -1570,43 +1669,51 @@ def watch(port):
                 st = json.loads(r.read())
                 conn.close()
             except (OSError, ValueError, http.client.HTTPException):
-                live.line('  %s  the endpoint has stopped' % paint(time.strftime('%H:%M'), 'dim'))
+                live.line('  %s  %s' % (paint(time.strftime('%H:%M'), 'dim'), tr('the endpoint has stopped', '端点已停止')))
                 return
             state = 'ready' if st['state'].startswith('ready') else st['state']
             if prev and state != prev:
                 live.line('  %s  %s' % (paint(time.strftime('%H:%M'), 'dim'), watch_event(prev, state, st)))
             prev = state
-            spent = 'ran %s · %s' % (mmss(st['ran']), units(st['cu'])) if st.get('ran') is not None else ''
+            spent = tr('ran %s · %s', '已运行 %s · %s') % (mmss(st['ran']), units(st['cu'])) if st.get('ran') is not None else ''
             if state == 'ready':
                 left = min(st['idle_stop_min'] * 60 - st['idle_s'], st['max_hours'] * 3600 - (st['ran'] or 0))
-                doing = ('answering %d request%s' % (st['active'], '' if st['active'] == 1 else 's') if st['active']
-                         else 'idle %s · stops in %s' % (mmss(st['idle_s']), mmss(left)))
-                live.put([('  ', ()), (dots[0] + ' GPU running', ('green', 'bold')), ('   ' + doing + '   ', ()), (spent, ('dim',))])
+                if st['active']:
+                    doing = tr('answering %d request%s', '正在处理 %d 个请求%s') % (
+                        st['active'], '' if CHINESE or st['active'] == 1 else 's')
+                else:
+                    doing = tr('idle %s · stops in %s', '已空闲 %s · %s 后停止') % (mmss(st['idle_s']), mmss(left))
+                live.put([('  ', ()), (dots[0] + tr(' GPU running', ' GPU 运行中'), ('green', 'bold')),
+                          ('   ' + doing + '   ', ()), (spent, ('dim',))])
             elif state in ('starting', 'stopping'):
-                what = 'starting · ' + st['stage'] if state == 'starting' else 'stopping'
+                what = tr('starting · ', '启动中 · ') + st['stage'] if state == 'starting' else tr('stopping', '正在停止')
                 live.put([('  ', ()), (dots[1] + ' GPU ' + what, ('cyan',)), ('   ' + spent, ('dim',))])
             else:
-                live.put([('  ', ()), (dots[2] + ' GPU off', ('bold',)), ('   starts on the next request, about 4 minutes', ('dim',))])
+                live.put([('  ', ()), (dots[2] + tr(' GPU off', ' GPU 已关闭'), ('bold',)),
+                          (tr('   starts on the next request, about 4 minutes', '   下次请求时启动，通常约 4 分钟'), ('dim',))])
             time.sleep(1)
     except KeyboardInterrupt:
         live.clear()
-        print('\n  Closed the live view; the endpoint keeps running.\n  %s %s watch   %s %s down'
-              % (paint('Live view', 'dim'), paint(cli(), 'cyan'), paint('Stop', 'dim'), paint(cli(), 'cyan')))
+        print(tr('\n  Closed the live view; the endpoint keeps running.\n  %s %s watch   %s %s down',
+                 '\n  已退出状态界面。端点继续运行。\n  %s %s watch   %s %s down')
+              % (paint(tr('Live view', '实时状态'), 'dim'), paint(cli(), 'cyan'), paint(tr('Stop', '停止'), 'dim'), paint(cli(), 'cyan')))
 
 
 def watch_event(prev, state, st):
     stop = st.get('last_stop') or {}
     if state in ('stopping', 'off') and prev in ('ready', 'starting'):
         if st.get('last_error') and prev == 'starting':
-            return paint('start failed: ' + st['last_error'], 'red')
-        cost = ': ran %s, %s' % (mmss(stop['ran']), units(stop['cu'])) if stop.get('ran') is not None else ''
-        why = 'after %s without requests' % minutes(st['idle_stop_min']) if stop.get('reason', '').startswith('idle') else stop.get('reason', '')
-        return 'GPU stopped %s%s' % (why, cost)
+            return paint(tr('start failed: ', '启动失败。') + st['last_error'], 'red')
+        cost = tr(': ran %s, %s', ' · 已运行 %s，%s') % (mmss(stop['ran']), units(stop['cu'])) if stop.get('ran') is not None else ''
+        why = stop.get('reason', '')
+        if why.startswith('idle'):
+            why = tr('after %s without requests', '因空闲 %s') % minutes(st['idle_stop_min'])
+        return tr('GPU stopped %s%s', 'GPU 已停止 %s%s') % (why, cost)
     if state == 'starting':
-        return 'GPU starting for a new request'
+        return tr('GPU starting for a new request', '收到请求，正在启动 GPU')
     if state == 'ready':
-        return paint('GPU ready', 'green')
-    return 'GPU ' + state
+        return paint(tr('GPU ready', 'GPU 已就绪'), 'green')
+    return 'GPU ' + tr(state, {'off': '已关闭', 'stopping': '正在停止'}.get(state, state))
 
 
 def install_colab():
@@ -1615,19 +1722,27 @@ def install_colab():
     uv = shutil.which('uv') or next((p for p in (os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv'),) if os.path.exists(p)), None)
     pipx = shutil.which('pipx')
     tool = 'uv' if uv or not pipx else 'pipx'
-    print("Google's Colab CLI is not installed yet. llm.py uses it to start and stop the GPU.", flush=True)
-    if not confirm('Install %s with %s%s?' % (COLAB_CLI, tool, ' (installs uv first)' if tool == 'uv' and not uv else '')):
+    print(tr("Google's Colab CLI is not installed yet. llm.py uses it to start and stop the GPU.",
+             '启动和停止 GPU 需要安装 Google Colab CLI。'), flush=True)
+    note = tr(' (installs uv first)', '（将先安装 uv）') if tool == 'uv' and not uv else ''
+    question = tr('Install %(package)s with %(tool)s%(note)s?', '使用 %(tool)s 安装 %(package)s%(note)s？')
+    if not confirm(question % {'package': COLAB_CLI, 'tool': tool, 'note': note}):
         return False
-    print('Installing...', end=' ', flush=True)
+    print(tr('Installing...', '正在安装…'), end=' ', flush=True)
     if tool == 'uv' and not uv:
         rc, out = run(['powershell', '-ExecutionPolicy', 'ByPass', '-c', 'irm https://astral.sh/uv/install.ps1 | iex'] if IS_WIN
                       else ['sh', '-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'], 900)
         if rc != 0:
-            print('failed:\n' + out[-2000:], flush=True)
+            print(tr('failed:\n', '安装失败\n') + out[-2000:], flush=True)
             return False
         uv = shutil.which('uv') or os.path.join(home_bin, 'uv.exe' if IS_WIN else 'uv')
-    rc, out = run([uv, 'tool', 'install', COLAB_CLI] if tool == 'uv' else [pipx, 'install', COLAB_CLI], 900)
-    print('done.' if rc == 0 else 'failed:\n' + out[-2000:], flush=True)
+    if tool == 'uv':
+        cmd = [uv, 'tool', 'install', '--python', '3.12', COLAB_CLI]
+    else:
+        interpreter = sys.executable if sys.version_info >= (3, 12) else '3.12'
+        cmd = [pipx, 'install', '--python', interpreter, COLAB_CLI]
+    rc, out = run(cmd, 900)
+    print(tr('done.', '安装完成。') if rc == 0 else tr('failed:\n', '安装失败\n') + out[-2000:], flush=True)
     return rc == 0
 
 
@@ -1652,34 +1767,46 @@ def colab_login():
         sys.stdout.flush()
         sys.stdout.buffer.write(b''.join(keep))
         sys.stdout.buffer.flush()
-    p.wait()
+    return p.wait()
 
 
 def setup():
     """First-run setup, idempotent: tools, Colab CLI, Google login, API key and ssh key; returns the Colab balance."""
     global COLAB
     os.makedirs(STATE, mode=0o700, exist_ok=True)
+    if COLAB_AUTH not in ('oauth2', 'adc'):
+        sys.exit(tr('LLM_COLAB_AUTH must be oauth2 or adc.', 'LLM_COLAB_AUTH 必须为 oauth2 或 adc。'))
     missing = [t for t in ('ssh', 'ssh-keygen') if not (shutil.which(t) or os.path.exists(find_tool(t)))]
     if missing:
-        sys.exit('Missing %s. Install an OpenSSH client: Ubuntu/Debian "sudo apt install openssh-client", Fedora "sudo dnf install '
-                 'openssh-clients", Windows "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"' % ' and '.join(missing))
+        sys.exit(tr('Missing %s. Install an OpenSSH client: ', '缺少 %s。请安装 OpenSSH 客户端。\n') % ', '.join(missing) +
+                 'Ubuntu/Debian "sudo apt install openssh-client", Fedora "sudo dnf install openssh-clients", '
+                 'Windows "Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0"')
     if not colab_present():
         if not install_colab():
-            sys.exit('The Colab CLI is needed. Install it with "uv tool install %s" (or pipx), then run this again.' % COLAB_CLI)
+            sys.exit(tr('Install the Colab CLI with "uv tool install --python 3.12 %s", then run this again.',
+                        '请运行 "uv tool install --python 3.12 %s" 安装 Colab CLI，然后重试。') % COLAB_CLI)
         COLAB = colab_cmd()
         if not colab_present():
-            sys.exit('Installed, but "colab" is not on PATH yet. Open a new terminal and run this again.')
-    bal, rate = usage()
+            sys.exit(tr('The Colab CLI was installed. Open a new terminal to refresh PATH and run this again.',
+                        'Colab CLI 已安装。请打开新终端以刷新 PATH，然后重试。'))
+    rc, out = colab(['usage'], COLAB_CHECK_TIMEOUT)
+    bal = parse_usage(out)[0] if rc == 0 else None
     if bal is None:
+        if COLAB_AUTH == 'adc' or 'Enter the authorization code:' not in out:
+            sys.exit(tr('Could not read Colab usage. ', '无法读取 Colab 用量。') + colab_error(rc, out))
+        if 'No recommended backend was available' in out:
+            sys.exit(tr('Colab OAuth2 needs an OS keyring. Configure it or use LLM_COLAB_AUTH=adc.',
+                        'Colab OAuth2 需要系统密钥环。请配置密钥环，或设置 LLM_COLAB_AUTH=adc 使用 ADC。'))
         if not (sys.stdin and sys.stdin.isatty()):
-            sys.exit('The Colab CLI is installed but not logged in yet. Run this in a terminal: %s setup' % cli())
-        print('\n%s: open the link below, sign in with the Google account of your Colab plan and paste the code here.'
-              % paint('Google login (only once)', 'bold'), flush=True)
-        colab_login()
-        bal, rate = usage()
+            sys.exit(tr('Run %s setup in a terminal to sign in to Colab.', '请在终端运行 %s setup 登录 Colab。') % cli())
+        print(tr('\n%s. Open the link below, sign in with the Google account of your Colab plan and paste the code here.',
+                 '\n%s。打开下方链接，登录订阅 Colab 的 Google 账号，再将授权码粘贴到这里。')
+              % paint(tr('Google login (only once)', '首次登录 Google'), 'bold'), flush=True)
+        bal = usage()[0] if colab_login() == 0 else None
         if bal is None:
-            sys.exit('The login did not work. Try again: %s setup' % cli())
-        print('%s Colab balance: %.1f compute units.\n' % (paint('Logged in.', 'bold', 'green'), bal), flush=True)
+            sys.exit(tr('Sign-in failed. Run %s setup to try again.', '登录失败。请运行 %s setup 重试。') % cli())
+        print(tr('%s Colab balance: %.1f compute units.\n', '%s Colab 余额 %.1f 计算单元。\n')
+              % (paint(tr('Logged in.', '登录成功。'), 'bold', 'green'), bal), flush=True)
     if not os.path.exists(KEY_FILE):
         fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(fd, 'wb') as f:
@@ -1687,7 +1814,7 @@ def setup():
     if not os.path.exists(SSH_KEY):
         rc, out = run([find_tool('ssh-keygen'), '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
         if rc:
-            sys.exit('ssh-keygen failed: ' + out)
+            sys.exit(tr('ssh-keygen failed: ', 'ssh-keygen 执行失败。') + out)
     write_opencode()
     return bal
 
@@ -1710,63 +1837,75 @@ def write_opencode(port=PORT):
 
 def endpoint_info(port, bal=None):
     info, me_cmd = profile(), cli()
-    rows = (('Base URL', 'http://%s:%d/v1' % (HOST, port)), ('API key', api_key()),
-            ('Models', 'ds41 (effort %s) · ds41-max (effort max)' % SETTINGS['effort']),
-            ('Context', '%s tokens per request · image input %s · about %s tok/s' % (
-                '{:,}'.format(int(info['CTX']) // 2), 'on' if info['MMPROJ'] == '1' else 'off', LAYOUTS[layout(*choice())]['SPEED'])))
+    images = tr('on', '开启') if info['MMPROJ'] == '1' else tr('off', '关闭')
+    rows = ((tr('Base URL', '端点地址'), 'http://%s:%d/v1' % (HOST, port)), (tr('API key', 'API 密钥'), api_key()),
+            (tr('Models', '模型'), tr('ds41 (effort %s) · ds41-max (effort max)', 'ds41（推理强度 %s） · ds41-max（推理强度 max）')
+             % SETTINGS['effort']),
+            (tr('Context', '上下文'), tr('%s tokens per request · image input %s · about %s tok/s',
+                                     '每个请求 %s 个 token · 图像输入%s · 约 %s token/秒') % (
+                '{:,}'.format(int(info['CTX']) // 2), images, LAYOUTS[layout(*choice())]['SPEED'])))
     print()
     for name, value in rows:
         print('  %-10s %s' % (name, paint(value, 'bold')))
     print()
-    for name, value in (('Try it', me_cmd + ' ask "Hello!"'), ('opencode', me_cmd + ' opencode [project folder]'), ('Stop', me_cmd + ' down')):
+    for name, value in ((tr('Try it', '试一下'), me_cmd + tr(' ask "Hello!"', ' ask "你好！"')),
+                        ('opencode', me_cmd + tr(' opencode [project folder]', ' opencode [项目目录]')),
+                        (tr('Stop', '停止'), me_cmd + ' down')):
         print('  %-10s %s' % (name, paint(value, 'cyan')))
-    print('\n' + paint('  About %.0f compute units per hour%s · stops after %s without requests'
-                       % (G4_CU_PER_HOUR, ' · balance %.1f' % bal if bal is not None else '', minutes(IDLE_MIN)), 'dim'))
+    balance = tr(' · balance %.1f', ' · 余额 %.1f') % bal if bal is not None else ''
+    print('\n' + paint(tr('  About %.0f compute units per hour%s · stops after %s without requests',
+                          '  每小时约 %.0f 计算单元%s · 空闲 %s 后停止') % (G4_CU_PER_HOUR, balance, minutes(IDLE_MIN)), 'dim'))
 
 
 def stopped_note(kind, rest):
     if kind != 'STOPPED':
-        sys.exit('The GPU may still be running. Run this again: %s down' % cli())
+        sys.exit(tr('The GPU may still be running. Run this again: %s down', 'GPU 可能仍在运行。请再次运行 %s down。') % cli())
     cu, ran = (rest.split() + ['None', 'None'])[:2]
-    done = paint(glyph('✓', '+') + ' Stopped', 'bold', 'green')
-    print(done + (' · the GPU ran %s · %s' % (mmss(float(ran)), units(float(cu))) if cu != 'None'
-                  else ' · nothing is running or billed now'))
+    done = paint(glyph('✓', '+') + tr(' Stopped', ' 已停止'), 'bold', 'green')
+    print(done + (tr(' · the GPU ran %s · %s', ' · GPU 运行了 %s · %s') % (mmss(float(ran)), units(float(cu))) if cu != 'None'
+                  else tr(' · nothing is running or billed now', ' · GPU 已释放')))
 
 
 def cmd_setup():
     bal = setup()
-    print('Setup done. Colab balance: %.1f compute units, about %.0f GPU hours.' % (bal, bal / G4_CU_PER_HOUR))
-    print('Next: %s up' % cli())
+    print(tr('Setup done. Colab balance: %.1f compute units, about %.0f GPU hours.',
+             '配置完成。Colab 余额为 %.1f 计算单元，约可运行 GPU %.0f 小时。') % (bal, bal / G4_CU_PER_HOUR))
+    print(tr('Next: %s up', '运行 %s up 启动') % cli())
 
 
 def cmd_up():
-    print(paint('DeepSeek V4.1 Flash on Colab', 'bold') + '\n')
-    bal = setup()
+    print(paint(tr('DeepSeek V4.1 Flash on Colab', '在 Colab 上运行 DeepSeek V4.1 Flash'), 'bold') + '\n')
     held = serve_running()
+    bal = None
     if held and held.get('choice') != list(choice()):
-        sys.exit('The endpoint runs with %s. To change that, stop it first: %s down'
-                 % (describe(*held['choice']) if held.get('choice') else 'other settings', cli()))
-    if bal < MIN_BALANCE and not (held and load_session()):
-        sys.exit('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f' % (bal, MIN_BALANCE))
+        sys.exit(tr('The endpoint runs with %s. To change that, stop it first: %s down',
+                    '当前端点使用 %s。请先运行 %s down 再修改。')
+                 % (describe(*held['choice']) if held.get('choice') else tr('other settings', '其他设置'), cli()))
     if not held:
+        bal = setup()
+        if bal < MIN_BALANCE and not load_session():
+            sys.exit(tr('Colab balance %.2f compute units is below LLM_MIN_BALANCE %.0f',
+                        'Colab 余额 %.2f 计算单元，低于 LLM_MIN_BALANCE（%.0f）') % (bal, MIN_BALANCE))
         choose_settings()
         with open(os.path.join(STATE, 'serve.out'), 'wb') as out:
             p = spawn_detached([sys.executable, os.path.realpath(__file__), 'serve', '--detached'], out)
         t0 = time.time()
         while not held:
             if p.poll() is not None or time.time() - t0 > 30:
-                sys.exit('The local endpoint did not start: %s' % (_read(os.path.join(STATE, 'serve.out')) or b'').decode('utf-8', 'replace'))
+                sys.exit(tr('The local endpoint did not start: %s', '本地端点启动失败。%s')
+                         % (_read(os.path.join(STATE, 'serve.out')) or b'').decode('utf-8', 'replace'))
             time.sleep(0.3)
             held = serve_running()
     conn, r = control_call(held['port'], '/_llm/up', {}, 120)
-    kind, rest = follow(r, paint('Starting a Colab G4 GPU', 'bold') + paint(' · about 4 minutes', 'dim'))
+    kind, rest = follow(r, paint(tr('Starting a Colab G4 GPU', '正在启动 Colab G4 GPU'), 'bold'))
     conn.close()
     if kind != 'READY':
-        print(paint('Start failed: ' + (rest or 'the local endpoint closed the connection'), 'red'))
-        sys.exit('Details: %s logs' % cli())
+        print(paint(tr('Start failed: ', '启动失败。') + (rest or tr('the local endpoint closed the connection', '本地端点已断开连接')), 'red'))
+        sys.exit(tr('Details: %s logs', '运行 %s logs 查看详情') % cli())
     secs = int(rest or 0)
-    print(paint('%s The GPU is already running' % glyph('●', '*') if secs < 2 else '\n%s Ready after %s' % (glyph('✓', '+'), mmss(secs)),
-                'bold', 'green'))
+    ready = (tr('%s The GPU is already running', '%s GPU 正在运行') % glyph('●', '*') if secs < 2
+             else tr('\n%s Ready after %s', '\n%s 已就绪，用时 %s') % (glyph('✓', '+'), mmss(secs)))
+    print(paint(ready, 'bold', 'green'))
     endpoint_info(held['port'], bal)
     watch(held['port'])
 
@@ -1791,7 +1930,7 @@ def cmd_down(everything=False):
             time.sleep(1)
     held = take_lock({'port': 0})
     if held:
-        sys.exit('Another llm.py command holds the lock (pid %s).' % held.get('pid'))
+        sys.exit(tr('Another llm.py command holds the lock (pid %s).', '另一个 llm.py 命令正在运行（PID %s）。') % held.get('pid'))
     try:
         still = stop_cloud(load_session(), 'down')
     finally:
@@ -1802,36 +1941,45 @@ def cmd_down(everything=False):
 
 def cmd_status():
     held, rows = serve_running(), []
+    endpoint_label = tr('Endpoint', '端点')
     if held:
         try:
             conn, r = control_call(held['port'], '/_llm/status', None, 10)
             st = json.loads(r.read())
             conn.close()
-            gpu = {'off': 'off, starts on the next request', 'starting': 'starting: ' + st['stage']}.get(st['state'], st['state'])
-            if st['state'].startswith('ready'):
-                gpu = '%s, idle %s of %s, %d request%s served, ran %s, %s' % (
-                    st['state'], mmss(st['idle_s']), minutes(st['idle_stop_min']), st['served'], '' if st['served'] == 1 else 's',
+            state = st['state']
+            gpu = {'off': tr('off, starts on the next request', '已关闭，下次请求时启动'),
+                   'starting': tr('starting: ', '启动中 · ') + st['stage'],
+                   'stopping': tr('stopping', '正在停止')}.get(state, state)
+            if state.startswith('ready'):
+                ready = '已就绪' if state == 'ready' else '已就绪（SSH 隧道重连中）'
+                gpu = tr('%s, idle %s of %s, %d request%s served, ran %s, %s',
+                         '%s，空闲 %s（上限 %s），处理了 %d 个请求%s，运行 %s，%s') % (
+                    tr(state, ready), mmss(st['idle_s']), minutes(st['idle_stop_min']), st['served'],
+                    '' if CHINESE or st['served'] == 1 else 's',
                     mmss(st['ran'] or 0), units(st['cu'] or 0))
-            rows += [('Endpoint', 'http://%s:%d/v1 · %s' % (HOST, held['port'], describe(*held['choice']) if held.get('choice') else '')),
+            rows += [(endpoint_label, 'http://%s:%d/v1 · %s' % (HOST, held['port'], describe(*held['choice']) if held.get('choice') else '')),
                      ('GPU', gpu)]
             if st.get('last_error'):
-                rows.append(('Last error', st['last_error']))
+                rows.append((tr('Last error', '最近错误'), st['last_error']))
         except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
-            rows.append(('Endpoint', 'pid %s not answering (%s)' % (held['pid'], e.__class__.__name__)))
+            rows.append((endpoint_label, tr('pid %s not answering (%s)', '进程 %s 无响应（%s）') % (held['pid'], e.__class__.__name__)))
     else:
-        rows.append(('Endpoint', 'not running (start it: %s up)' % cli()))
-    bal, rate = usage()
-    rows.append(('Colab', 'session %s %s, balance %s compute units' % (NAME, 'running' if session_alive() else 'not running',
-                                                                        '%.1f' % bal if bal is not None else 'unknown')))
+        rows.append((endpoint_label, tr('not running (start it: %s up)', '端点未运行，可用 %s up 启动') % cli()))
+    bal, _ = usage()
+    active = session_alive()
+    session = {True: tr('running', '运行中'), False: tr('not running', '未运行'), None: tr('status unknown', '状态未知')}[active]
+    balance = '%.1f' % bal if bal is not None else tr('unknown', '未知')
+    rows.append(('Colab', tr('session %s %s, balance %s compute units', '会话 %s %s，余额 %s 计算单元') % (NAME, session, balance)))
     if held and os.path.exists(KEY_FILE):
-        rows.append(('API key', api_key()))
+        rows.append((tr('API key', 'API 密钥'), api_key()))
     for name, value in rows:
         print('  %-10s %s' % (name, value))
 
 
 def cmd_logs():
     raw = _read(LOG)
-    print(redact(raw.decode('utf-8', 'replace')[-3000:]) if raw is not None else '(no local log)')
+    print(redact(raw.decode('utf-8', 'replace')[-3000:]) if raw is not None else tr('(no local log)', '（暂无本地日志）'))
     if session_alive():
         rc, out = vmx('cat /content/res/timeline.txt; tail -n 25 /content/res/server.log', 40)
         print(redact(out))
@@ -1839,25 +1987,27 @@ def cmd_logs():
 
 def cmd_settings():
     if serve_running():
-        sys.exit('The endpoint is running with: %s\nStop it first to change them: %s down' % (settings_summary(), cli()))
+        sys.exit(tr('The endpoint is running with: %s\nStop it first to change them: %s down',
+                    '当前端点设置为 %s\n请先运行 %s down，再修改设置。') % (settings_summary(), cli()))
     if not (sys.stdin and sys.stdin.isatty()):
-        sys.exit('Settings: %s\nChange them in a terminal, or edit %s' % (settings_summary(), SETTINGS_FILE))
+        sys.exit(tr('Settings: %s\nChange them in a terminal, or edit %s',
+                    '当前设置  %s\n请在终端修改，或编辑 %s。') % (settings_summary(), SETTINGS_FILE))
     choose_settings(force=True)
 
 
 def cmd_watch():
     held = serve_running()
     if not held:
-        sys.exit('The endpoint is not running. Start it first: %s up' % cli())
+        sys.exit(tr('The endpoint is not running. Start it first: %s up', '端点未运行。请先运行 %s up。') % cli())
     if not TTY[0]:
-        sys.exit('watch needs a terminal; use "%s status" for a snapshot' % cli())
+        sys.exit(tr('watch needs a terminal; use "%s status" for a snapshot', 'watch 需要交互式终端。也可以用 "%s status" 查看当前状态。') % cli())
     watch(held['port'])
 
 
 def cmd_ask(words):
     held = serve_running()
     if not held:
-        sys.exit('The endpoint is not running. Start it first: %s up' % cli())
+        sys.exit(tr('The endpoint is not running. Start it first: %s up', '端点未运行。请先运行 %s up。') % cli())
     model = 'ds41-max' if '--max' in words else 'ds41'
     body = {'model': model, 'stream': True, 'messages': [{'role': 'user', 'content': ' '.join(w for w in words if w != '--max') or 'Hello!'}]}
     conn, r = http_call(held['port'], 'POST', '/v1/chat/completions', json.dumps(body).encode(),
@@ -1869,13 +2019,13 @@ def cmd_ask(words):
         line = raw.decode('utf-8', 'replace').strip()
         wait = re.match(r': starting gpu vm \((\d+) s\)', line)
         if wait:
-            live.show(mmss(wait.group(1)), 'starting the GPU, about 4 minutes')
+            live.show(mmss(wait.group(1)), tr('starting the GPU', '正在启动 GPU'))
         if not line.startswith('data: {'):
             continue
         event = json.loads(line[6:])
         if event.get('error'):
             live.clear()
-            sys.exit('\nerror: %s' % event['error'].get('message', event['error']))
+            sys.exit(tr('\nerror: %s', '\n请求失败。%s') % event['error'].get('message', event['error']))
         timings = event.get('timings') or timings
         for choice in event.get('choices', []):
             delta = choice.get('delta') or {}
@@ -1892,7 +2042,8 @@ def cmd_ask(words):
     conn.close()
     print()
     if timings and timings.get('predicted_n'):
-        print(paint('%s: %d tokens at %.1f tokens/s' % (model, timings['predicted_n'], timings.get('predicted_per_second', 0)), 'dim'))
+        print(paint(tr('%s: %d tokens at %.1f tokens/s', '%s 生成了 %d 个 token，速度为 %.1f token/秒')
+                    % (model, timings['predicted_n'], timings.get('predicted_per_second', 0)), 'dim'))
 
 
 def find_opencode():
@@ -1905,10 +2056,11 @@ def find_opencode():
 def cmd_opencode(args):
     exe = find_opencode()
     if not exe:
-        sys.exit('opencode is not installed. Get it from https://opencode.ai, then run this again.')
+        sys.exit(tr('opencode is not installed. Get it from https://opencode.ai, then run this again.',
+                    '请从 https://opencode.ai 安装 opencode，然后重试。'))
     held = serve_running()
     if not held:
-        sys.exit('The endpoint is not running. Start it first: %s up' % cli())
+        sys.exit(tr('The endpoint is not running. Start it first: %s up', '端点未运行。请先运行 %s up。') % cli())
     if held.get('choice'):
         os.environ.pop('LLM_PROFILE', None)
         os.environ['LLM_IMAGES'], os.environ['LLM_CONTEXT'] = '1' if held['choice'][0] else '0', str(held['choice'][1])
@@ -1919,8 +2071,15 @@ def cmd_opencode(args):
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else 'help'
-    if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
+    if CHINESE:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(encoding='utf-8', errors='replace')
+    elif sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(errors='replace')
+    if cmd in ('help', '--help', '-h'):
+        print(tr(USAGE, USAGE_ZH))
+        return
     if '--fast' in args and cmd not in ('ask', 'opencode'):
         os.environ['LLM_PROFILE'] = CHILD_ENV['LLM_PROFILE'] = 'fast'
     os.makedirs(STATE, mode=0o700, exist_ok=True)
@@ -1937,11 +2096,12 @@ def main():
         elif cmd in commands:
             commands[cmd]()
         else:
-            sys.exit(USAGE)
+            sys.exit(tr(USAGE, USAGE_ZH))
     except KeyboardInterrupt:
         print()
         if cmd == 'up' and serve_running():
-            print('Interrupted. The GPU may keep starting in the background. Stop it with: %s down' % cli())
+            print(tr('Interrupted. The GPU may keep starting in the background. Stop it with: %s down',
+                     '已中断等待。GPU 可能仍在后台启动。运行 %s down 可停止。') % cli())
         sys.exit(130)
 
 
