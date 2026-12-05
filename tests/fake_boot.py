@@ -17,10 +17,10 @@ def st(msg):
 def main():
     with open(os.path.join(R, 'boot.pgid'), 'w') as f:
         f.write(str(os.getpgid(0)))
-    env = {k: v for k, v in os.environ.items() if k in ('CTX', 'UBATCH', 'MMPROJ', 'MOE_CACHE_MIB', 'DYN', 'DRAFT', 'UNCENSOR') or k.startswith('X_')}
+    env = {k: v for k, v in os.environ.items() if k in ('CTX', 'UBATCH', 'MMPROJ', 'SLOTS', 'DRAFT', 'DEPTH', 'EFFORT') or k.startswith('X_')}
     env['FAKE_MODE'] = MODE
     files = [os.path.relpath(os.path.join(d, f), C) for d, _, fs in os.walk(V) for f in fs]
-    want = ['secrets/key', 'vm/libpin.so', 'vm/boot.sh', 'vm/serve.sh', 'vm/build.sh', 'vm/patches/series']
+    want = ['secrets/key', 'vm/boot.sh', 'vm/serve.sh', 'vm/build.sh']
     check = {'missing': [p for p in want if not os.path.exists(os.path.join(C, p))],
              'crlf': [f for f in files + ['secrets/key'] if b'\r' in open(os.path.join(C, f), 'rb').read()],
              'secrets': sorted(os.listdir(os.path.join(C, 'secrets'))),

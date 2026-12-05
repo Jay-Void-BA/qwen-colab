@@ -1,113 +1,120 @@
 <div align="center">
 
-<h1>DeepSeek V4.1 Flash on one Colab GPU</h1>
+<h1>Qwen3.8-27B on one Colab A100</h1>
 
-<p><b>The uncensored 249 GB model as your own OpenAI-compatible endpoint, at over 100 tokens a second.</b><br>
-One command, one Google Colab G4, no server of your own.<br>
-Runs on a Google AI Pro subscription: 200 compute units every month, about 9 per hour of use.</p>
-
-https://github.com/user-attachments/assets/6ab03b08-6992-4fc6-8d6a-9c809c8c6336
+<p><b>The uncensored 27B model as your own OpenAI-compatible endpoint.</b><br>
+One command, one Google Colab A100, no server of your own.</p>
 
 </div>
 
 [简体中文](README.md) · English
 
+## What this is
+
+`llm.py` allocates a **Colab A100 (40GB)** and serves Hugging Face's
+[`HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF`](https://huggingface.co/HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF)
+as an OpenAI-compatible endpoint on `http://127.0.0.1:18080/v1`. The model, the downloads and the build all happen on the Colab VM; only a small stdlib proxy runs on your machine.
+
+```text
+app --HTTP--> llm.py on 127.0.0.1:18080 --SSH tunnel--> Colab VM: gate.py :18080 --> llama-server :18081
+```
+
+Defaults:
+
+| | Value |
+| --- | --- |
+| GPU | Colab A100 40GB (`--gpu A100`) |
+| Quantization | `Q4_K_P`, 17.9 GB |
+| Context per request | 131,072 tokens (up to 262,144) |
+| Image input | on (loads the 0.9 GB vision projector) |
+| Speculative decoding | HauhauCS FastMTP draft, depth 3 |
+| Reasoning effort | `xhigh` (also low / medium) |
+| Model names | `qwen38` (default effort), `qwen38-max` (top effort, xhigh) |
+
 ## Quick start
 
-You need a Google AI Pro subscription (200 Colab compute units a month) or Colab Pro (100 a month), Python 3.9 or newer and an SSH client. It runs on Linux, macOS and Windows (PowerShell or cmd; type `python` if `python3` is not found).
+You need Python 3.9 or newer, an OpenSSH client, and a Colab plan with A100 access. Linux, macOS and Windows (PowerShell or cmd) work.
 
 ```bash
-git clone https://github.com/Jay-Void-BA/deepseek-colab.git deepseek-colab && cd deepseek-colab
+git clone https://github.com/Jay-Void-BA/deepseek-colab.git
+cd deepseek-colab
 python3 llm.py up
 ```
 
-The first run offers to install Google's Colab CLI, walks you through the Google login and asks for a few defaults (image input, context size, reasoning effort, idle stop; Enter keeps each one). Then it starts a G4 GPU and shows each step until your endpoint is ready:
+The first run installs Google's Colab CLI (asks first), walks you through the Google login (it prints a link; you paste the code back), creates your API key and SSH key, asks for a few defaults (Enter keeps each one), then allocates an A100 and reports each step:
 
 ```text
-Starting a Colab G4 GPU
+Starting a Colab A100 GPU
 
-   0:06  ✓  G4 GPU allocated
-   0:12  ✓  image encoder downloaded (1 GB)
-   0:19  ✓  draft model downloaded (8 GB)
-   0:21  ✓  uncensored tensors downloaded (1.7 GB)
-   0:55  ✓  model downloaded (138 GB)
-   2:19  ✓  llama.cpp built
-   2:34  ✓  model loaded onto the GPU
-   2:41  ✓  RAM freed, cold experts pinned
-   3:22  ✓  Engram table loaded (110 GB)
-   3:23  ✓  warmup answer done
+   0:06  ✓  A100 GPU allocated
+   0:09  ✓  image encoder downloaded (0.9 GB)
+   0:12  ✓  FastMTP draft downloaded (0.9 GB)
+   0:41  ✓  model downloaded (18 GB)
+   2:05  ✓  llama.cpp built
+   2:19  ✓  model loaded onto the GPU
+   2:26  ✓  warmup answer done
 
-✓ Ready after 3:24
+✓ Ready after 2:26
 
   Base URL   http://127.0.0.1:18080/v1
-  API key    sk-ds41-3f9c...
-  Models     ds41 (effort 50) · ds41-max (effort max)
-  Context    262,144 tokens per request · image input on · about 105.6 tok/s
-
-  Try it     python3 llm.py ask "Hello!"
-  opencode   python3 llm.py opencode [project folder]
-  Stop       python3 llm.py down
-
-  ● GPU running   idle 2:13 · stops in 7:47   ran 6:31 · about 0.97 compute units
+  API key    sk-qwen38-3f9c...
+  Models     qwen38 (effort xhigh) · qwen38-max (effort xhigh)
+  Context    131,072 tokens per request · image input on
 ```
 
-The last line stays live: GPU on or off, the countdown to the automatic stop, the cost so far. Paste the base URL and key into any OpenAI-compatible app: Open WebUI, the OpenAI SDKs, curl. `python3 llm.py opencode` starts opencode already connected, in any shell. After 10 minutes without requests the GPU stops by itself, and the next request starts it again. `python3 llm.py down` stops everything right away.
+> The timings above are illustrative, derived from the 19.7 GB download and a single-GPU build; they are not measured. Real times depend on Hugging Face bandwidth and A100 availability.
 
-## CLI version, language and allocation
+Paste the base URL and key into any OpenAI-compatible app: Open WebUI, the OpenAI SDKs, curl. `python3 llm.py opencode` starts opencode already connected. After 10 minutes without requests the GPU stops by itself, and the next request starts it again (about 2 minutes). `python3 llm.py down` stops everything right away.
 
-Setup installs the verified official `google-colab-cli==0.8.0` when `colab` is missing. The Colab CLI runs on Python 3.12 or newer. The local `llm.py` wrapper runs on Python 3.9 or newer. Set `LLM_COLAB_AUTH=adc` to use configured Application Default Credentials, or use the default OAuth2 flow with an OS keyring.
+## Commands
 
-The terminal follows the system language. Set `LLM_LANG=zh` for Simplified Chinese or `LLM_LANG=en` for English.
-
-G4 allocation shows a countdown and times out after 180 seconds by default. Set `LLM_ALLOC_TIMEOUT=300` to allow five minutes. Restart the local endpoint to apply a new language, auth mode or allocation timeout.
-
-## What you get
-
-| | Images on (default) | Text only, up to 131K (`--fast`) |
-| --- | --- | --- |
-| Decode speed | 105.6 tok/s | 118.7 tok/s |
-| Context per request | 262,144 tokens | 131,072 tokens |
-| Image input | yes | no |
-| First token, 8K / 32K prompt | 9.9 / 27.8 s | 8.8 / 23.4 s |
-| Follow-up turns (prompt cache) | about 1 s | about 1 s |
-
-Image input and context size are separate settings. Text only up to 131K gets the faster memory layout; everything else runs at the left column's speed. Both serve two requests at a time, with tool calling and separate reasoning output. Speeds are the average of six fixed answers at reasoning effort max.
+| Command | Effect |
+| --- | --- |
+| `python3 llm.py up` | set up on first use, start the GPU, print the endpoint, then show the live view |
+| `python3 llm.py up --fast` | text only with a 32K context: the memory-frugal layout |
+| `python3 llm.py down` | stop the GPU and the local endpoint |
+| `python3 llm.py status` | endpoint state, Colab balance and session |
+| `python3 llm.py watch` | live view: GPU state, idle countdown, cost so far |
+| `python3 llm.py settings` | change image input, context, reasoning effort and the automatic stops |
+| `python3 llm.py ask "question"` | one streamed answer |
+| `python3 llm.py logs` | local log plus the VM boot timeline and server log |
+| `python3 llm.py setup` | install and log in only, start nothing |
 
 ## What it costs
 
-This project costs about **9 Colab compute units per hour** (8.9 measured) while the GPU runs.
+Colab bills this GPU by the hour at the A100 rate for your plan. `python3 llm.py status` shows the rate the Colab CLI reports, and the "ran" figure in `watch` is computed from that same rate. This repo **does not hardcode a price**, so it cannot mislead you about your plan.
 
-| Plan | Compute units every month | GPU hours |
-| --- | --- | --- |
-| Google AI Pro | 200 | about 22 |
-| Colab Pro | 100 | about 11 |
+Each start spends about 2 minutes on download and load. Nothing runs, and nothing is billed, while the GPU is off.
 
-Each start spends about 4 minutes (about 0.6 units) on downloading and loading. When you're not using it, nothing runs and nothing is billed.
+## Where the 40 GB goes
+
+The GPU has to hold the 17.9 GB of weights, the KV cache for a 128K context, compute buffers, the 0.9 GB vision projector and the 0.9 GB draft model at the same time.
+
+Qwen3.8-27B is a **64-layer hybrid**: 48 linear-attention layers (which barely touch KV on a 40GB card) and 16 full-attention layers. The full-attention layers use 4 KV heads × 256 dimensions, about 4 KB per token per layer at fp16, so roughly **64 KB per token** across 16 layers: about **8 GB for 128K tokens**.
+
+If you run short on memory, in this order:
+
+1. `python3 llm.py settings` and drop the context to 64K or 32K;
+2. `--fast` (text only, no vision projector);
+3. set `LLM_DRAFT=0` to drop the draft model (saves 0.9 GB, costs decode speed).
 
 ## How it works
 
-<img src="docs/assets/architecture.svg" width="820" alt="Your computer runs llm.py, a local OpenAI endpoint, connected through an SSH tunnel to a Google Colab G4 VM. The GPU (96 GB) holds attention, dense layers, about 7,800 hot experts, the draft model, the KV cache and the image encoder. RAM (190 GB) holds the 110.6 GB Engram table and all other experts, which are copied to the GPU on a miss. Hugging Face supplies about 260 GB per start.">
+- **The model.** HauhauCS's uncensored "Aggressive" quant of Qwen3.8-27B, keeping the native MTP/NextN head. K_P quants spend a few percent more bytes to preserve quality where it matters, roughly one to two quant levels above the base quant at similar size.
+- **FastMTP.** A 0.9 GB 32K draft sidecar proposes several tokens and the full target verifies them in one pass. The model card reports up to 3.02x document TG versus MTP disabled on an RTX PRO 6000. **That is not a measurement on an A100 by this repo**; what you get depends on context length and generation type.
+- **The build.** `vm/build.sh` pins llama.cpp to the commit the model card requires (`4df29be`), downloads and checksums the FastMTP patch shipped with the model, then builds with `-DCMAKE_CUDA_ARCHITECTURES=80` for the A100 (sm_80).
 
-- **The model.** ISTA-DASLab's 2-bit GSQ-RCO quantization of DeepSeek V4.1 Flash, which matched the original on their AIME, GPQA and LiveCodeBench runs. At every start, AtomicChat's 82 uncensored tensors are spliced in.
-- **The memory trick.** Each token uses 6 of the 384 experts in a layer, and some experts are used far more than others. The hottest 7,800 live on the GPU. The rest wait in RAM and cross PCIe only on a miss.
-- **The speed.** A small draft model guesses two tokens ahead and the big model checks both in one pass. On top of that, llama.cpp gets 22 patches: fused kernels, an expert cache that runs on the GPU, copies aligned to whole memory lines. Every one was checked to produce the same tokens as the build before it, within floating-point noise.
-
-<img src="docs/assets/speed.svg" width="820" alt="Decode speed by milestone: first run on IQ2_XS 43.5 tokens per second, GPU expert cache 70, draft model 87, fused kernels 100, device cache lookup 110, aligned copies 118.7. With images and 262K context it runs at 105.6.">
+More detail in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Read next
 
-- [SETUP.md](SETUP.md): every platform, settings, connecting apps, troubleshooting.
+- [SETUP.md](SETUP.md): every platform, all settings, connecting apps, troubleshooting.
 - [AGENT_START_HERE.md](AGENT_START_HERE.md): point your AI coding agent here and it can set things up and help you.
-- [docs/how-it-works.md](docs/how-it-works.md): the memory layout, the boot sequence and every patch.
 
 ## Credits
 
-Built on DeepSeek V4.1 Flash by DeepSeek, the GSQ-RCO GGUF by ISTA-DASLab, uncensored tensors by AtomicChat, the DSpark draft GGUF by unsloth, llama.cpp by ggml-org and Google's Colab CLI. The model files come straight from their Hugging Face pages, under their licenses.
+Model and tooling: Qwen3.8-27B by the Qwen team, the uncensored quants and FastMTP by HauhauCS, llama.cpp by ggml-org, Google's Colab CLI. Model files come straight from their Hugging Face pages under their licenses (this model is apache-2.0).
 
-Forked from the original DeepSeek Colab project by leonxger. [Upstream repository](https://github.com/leonxger/deepseek-colab)
+Repo structure derived from leonxger's DeepSeek Colab project. [Upstream repository](https://github.com/leonxger/deepseek-colab)
 
 Uncensored means the model refuses less often. What you do with it is up to you.
-
-## What's next
-
-DeepSeek V4.1 Flash is the first model. More models are planned, each tuned for Colab the same way, so that this repo becomes a hub: pick a model at the start, run `up`, and get fast inference from the same optimized kernels and memory layout.

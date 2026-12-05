@@ -1,90 +1,83 @@
 # How it works
 
-DeepSeek V4.1 Flash has 552 billion parameters in 40 layers, plus a 196-billion-parameter Engram lookup table. Even at 2 bits that is 249 GB, and the biggest single GPU on Colab has 96 GB. This page explains how it still runs at over 100 tokens a second.
+Qwen3.8-27B is a dense 27B model: 64 layers, hidden size 5,120, FFN 17,408, a 248,320-token vocabulary. At `Q4_K_P` it is 17.9 GB, which fits on a single Colab A100 with room left for a long context. This page explains what runs where and why the numbers come out the way they do.
 
 ## The files
 
 | What | Source (pinned revision) | Size |
 | --- | --- | --- |
-| Backbone, GSQ-RCO IQ2_XXS (2.0 bits per weight on average) | ISTA-DASLab, shards 1-5 | 138.2 GB |
-| Engram table, IQ4_NL | ISTA-DASLab, shard 6 | 110.6 GB |
-| Uncensored tensors (82: `attn_output_b` and `ffn_down_shexp` of all 40 layers, and 2 `engram_wkv`) | AtomicChat, by HTTP range reads | 1.7 GB |
-| DSpark draft model, Q8_0 | unsloth | 8.0 GB |
-| Image encoder (mmproj, BF16) | ISTA-DASLab | 1.0 GB |
+| Target model, `Q4_K_P` | HauhauCS, `993a5971...` | 17.92 GB |
+| FastMTP draft sidecar, 32K | HauhauCS, same revision | 0.90 GB |
+| Vision projector (mmproj), BF16 | HauhauCS, same revision | 0.93 GB |
+| FastMTP llama.cpp patch | HauhauCS, same revision | 2.4 KB |
 
-AtomicChat's uncensored files are ISTA-DASLab's shards in an older layout, with exactly those 82 tensors replaced by tensors of the same type and size. `vm/mkpatch.py` reads only those bytes from AtomicChat's repo, and `vm/applypatch.py` writes them over ISTA's tensors at their offsets, checking every sha256. The result is the uncensored model in the current layout without a second 249 GB download. `UNCENSOR=0` skips the splice.
+All three model files are verified after download against the byte sizes and sha256 values published in the repository's own `SHA256SUMS` (`vm/checksizes.py`). A truncated range download fails there, not inside the model loader.
 
-## Where every byte lives
+`Q4_K_P` is a HauhauCS "Perfect" quant: the same tensor layout as any GGUF, with quantisation choices tuned per model. It is roughly one to two quant levels above the plain `Q4_K_M` at about 5-15% more bytes.
 
-The G4 VM has an RTX PRO 6000 Blackwell (96 GB), 190 GB of RAM and a local disk that writes at only about 250 MB/s. So the weights go into a RAM disk, never onto the disk.
+## Where every byte lives (A100 40 GB)
 
-| GPU, 96 GB | RAM, 190 GB |
+| GPU, 40 GB | Amount |
 | --- | --- |
-| attention, dense layers, shared experts | the Engram table (110.6 GB) |
-| expert cache: 7,814 hottest experts, pinned (66.8 GB) | the other experts, pinned for fast copies (65.2 GB) |
-| dynamic cache slots for misses (110 per group) | |
-| draft model, KV cache for 2 x 262K, compute buffers | |
-| image encoder (when image input is on) | at least 2.1 GB stays free |
+| Target weights, Q4_K_P | 17.9 GB |
+| KV cache, 16 full-attention layers | ~8 GB at 128K tokens |
+| Draft model, FastMTP 32K | 0.9 GB |
+| Vision projector (when image input is on) | 0.9 GB |
+| Compute buffers and CUDA context | ~2-4 GB |
 
-Each token picks 6 of the 384 routed experts in every layer, and the choice is skewed. The cache is filled in the order of `vm/profile-IQ2_XXS.txt`, a hotness ranking measured on real traffic. Once those experts are on the GPU, their RAM copies are punched out of the RAM disk (`vm/punch.py`), which is what makes room for the Engram table. On a miss, the expert is copied from pinned host memory into a dynamic slot and computed on the GPU, so all expert math happens on the GPU.
+The model is a **hybrid**: 48 of the 64 layers are linear attention, which keeps a fixed-size recurrent state instead of a growing KV cache. Only 16 layers (`full_attention_interval = 4`) keep per-token KV.
 
-RAM is the binding limit. The cache size and slot count of the two layouts in `LAYOUTS` (`llm.py`) were measured so that RAM never drops below 2 GB, even with a 245K-token prompt.
+Those 16 layers use `num_key_value_heads = 4` with `head_dim = 256`, so 1,024 values per K and per V per layer. At fp16 that is 2 bytes × 2 × 1,024 = 4 KB per token per layer, and 16 layers gives about 64 KB per token:
+
+| Context per request | KV cache, fp16 |
+| --- | --- |
+| 32K | ~2 GB |
+| 128K | ~8 GB |
+| 256K | ~16 GB |
+
+That is why context is the main memory knob here, and why 128K is the default rather than the model's native 262K.
 
 ## The boot sequence
 
-`vm/boot.sh` writes a timeline that `llm.py logs` shows:
+`vm/boot.sh` runs on the VM and does four things, with the downloads and the build in parallel:
 
-1. In parallel: download the backbone (64 parallel range requests, about 3.5 GB/s from Hugging Face's CDN) and the draft model, fetch the uncensored tensors and the image encoder, and build llama.cpp (`vm/build.sh`, about 2 minutes on the VM's CPUs).
-2. Check the shard sizes and apply the splice. The Engram file starts as an empty sparse file with its real header.
-3. Start llama-server. Once it is healthy, verify that the weights sit on the GPU, then free their RAM copies and the resident experts.
-4. Pin the cold experts with `cudaHostRegister` (`vm/pin.c`, preloaded into the server), so misses copy at PCIe speed.
-5. Download the Engram table into the hole that the punching left.
-6. Send one warmup request, then start `vm/gate.py` on port 18080. The tunnel from `llm.py` can connect at any time, but only reaches the server after this point, so no request ever sees a half-filled Engram table.
+1. **Download** (`vm/jobs.py` + `vm/pfetch.py`). Each file is fetched as parallel HTTP byte ranges straight into its final path, so a resumable download costs nothing extra on a retry. `HF_TOKEN` is only uploaded when you set it, and it is deleted with the rest of the secrets when the session stops.
+2. **Build** (`vm/build.sh`). Clone llama.cpp, check out `4df29be4f4c3673f428170fda944a5b19f743bb8` (the commit the model card requires), download the FastMTP patch and verify its sha256, apply it, then `cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=80`. Architecture 80 is Ampere, which is the A100; the original project targeted 120 for the G4's Blackwell card, so this had to change.
+3. **Verify** (`vm/checksizes.py`). Size and sha256 for every file.
+4. **Serve** (`vm/serve.sh`). Start `llama-server` with `--alias qwen38,qwen38-max`, then wait for `/health` and run one small warmup completion.
 
-## Why decoding is fast
+Only after the warmup does `vm/gate.py` open port 18080. The gate is a plain TCP forwarder that exists for exactly this reason: the SSH tunnel from `llm.py` is up long before the model is, and the proxy answers `/health` with 503 until the gate appears, so no request can reach a half-loaded server.
 
-- **Speculative decoding.** The DSpark draft model proposes 2 tokens. The big model verifies both in one pass and keeps the ones it agrees with, on average 2.25 tokens per step. Verification is exact.
-- **One CUDA graph per step.** The expert-cache lookup runs on the GPU, so a verify step has no host round trip per layer.
-- **Fewer, fused kernels.** The hyper-connection chain, the gating weights and several gathers are fused.
-- **Copies that read whole memory lines.** GGUF aligns tensors to 32 bytes, so 86% of the cold expert bytes start in the middle of a 128-byte line, and copies from such addresses ran at 33 GB/s. Copies that start on line boundaries run at 43-54 GB/s.
-- **Copy engine for misses** (text-only layout only). The DMA engine copies misses from aligned sources while the GPU computes. With the image encoder loaded, an image prompt stalls this path, so the other layout uses the copy kernel instead.
+## Why the FastMTP patch is needed
 
-Prefill uses DeepSeek's encoder-decoder structure (CED). Prompt tokens before the last 2,414 positions only need the 20 encoder layers, which makes the first token 2-2.5x faster. The result is exact: 2,414 tokens is the full reach of the stacked sliding windows.
+The draft sidecar is not an ordinary draft model. It carries a `d2t` tensor that trims the output vocabulary from the model's 248,320 tokens down to the 32,768 the draft actually predicts over. Upstream llama.cpp's `qwen35` loader does not know that tensor: load it unpatched and you get
 
-## The patches
+```
+expected 5120, 248320, got 5120, 32768
+```
 
-`vm/build.sh` applies `vm/patches/series` in order to llama.cpp b11963 at a pinned commit. The step times are milliseconds per verify step on identical texts, measured on one VM each.
+The 2.4 KB patch teaches the loader to read `d2t` and size the output layer from it. It touches only `src/models/qwen35.cpp`. Because the patch anchors on that file's exact content, the llama.cpp commit is pinned and checked, and a mismatch is a hard failure rather than a silent build.
 
-| Patch | What it does | Measured |
-| --- | --- | --- |
-| `apply_pr30966.py` | upstream PR #30966: a GPU cache for experts that live in host memory | base of the layout |
-| `patch_e.py` | fills the cache in hotness order and pins those experts, lists them for punching | base of the layout |
-| `patch_ced.py` | exact encoder-only prefill for early prompt tokens | first token 2-2.5x faster |
-| `patch_cedspec.py` | keeps that prefill on with the draft model | 32K first token 45 to 28 s |
-| `patch_dsparkfix.py` | stops a draft cleanly on an empty candidate list | crash fix |
-| `patch_fuse.py`, `patch_mmvf.py`, `patch_fuse2.py` | verify-step fusions, split-K mat-vec for long rows | 3,368 to 2,723 kernels per step |
-| `patch_prefetch.py`, `patch_predict.py`, `patch_peakdump.py` | expert prefetch, prediction, buffer diagnostics; off at runtime | kept because later patches build on them |
-| `patch_copybatch.py` | one gather kernel per expert copy in large batches | prefill |
-| `patch_devcache.py` | expert-cache lookup on the GPU, one graph per step | +4.1% decode |
-| `patch_hcfuse.py` | hyper-connection chain in 2 kernels instead of 7 | -2.75% per step |
-| `patch_cedmm.py` | keeps the fast prefill on for text prompts while the image encoder is loaded | 32K first token 38.7 to 24.8 s |
-| `patch_cbdiet.py` | 2.4 GB smaller compute buffer, which became more cache slots | +4.6% decode |
-| `patch_asyncin.py`, `patch_chunk1.py`, `patch_seqrm.py` | no host syncs at the step boundary | 20.50 to 20.20 ms |
-| `patch_align.py` | expert copies read whole 128-byte lines | 20.19 to 19.83 ms |
-| `patch_dma.py`, `patch_dmaalign.py` | misses by the copy engine from aligned sources (`--fast`) | 19.72 to 18.79 ms |
+## What speculative decoding buys
 
-## What "lossless" means here
+`--spec-type draft-mtp` with `--spec-draft-n-max 3`: the draft proposes up to three tokens, the target verifies all of them in a single forward pass, and anything past the first disagreement is discarded. Because the verification is exact, the output distribution is the target model's — speculative decoding changes speed, not answers.
 
-Every speedup was measured against the build before it, on the same weights:
-- a greedy comparison of 25 prompts (KL divergence of the next-token distributions, at most 0.0025, the noise floor of two parallel slots);
-- a 10-task coding quality check (10/10);
-- six fixed long answers, which must be token-identical or differ only at near-ties.
+The model card reports up to 3.02x document TG and 1.93x reasoning TG versus MTP disabled, measured on an RTX PRO 6000 Blackwell at 204,800 context. **Those are the author's numbers on different hardware, not measurements of this repo on an A100.** Acceptance rate depends on how predictable the text is: long documents accept more drafted tokens than short factual answers, and a context that already fills the KV cache leaves less room for the draft.
 
-The 2-bit quantization itself is the one loss against the original FP8/FP4 model. ISTA-DASLab's IQ2_XXS matched the original on their AIME25 (100.0), GPQA-Diamond (90.9) and LiveCodeBench v6 (89.7) runs at reasoning effort 50, before the uncensored splice.
+## Reasoning effort
 
-## Limits
+The chat template reads `reasoning_effort` and **rejects anything outside `low`, `medium` and `xhigh`** — passing `high` or `max` raises inside the template, so this repo never sends them. `llm.py` sets the server default to `xhigh` and only rewrites the field when a client asks for `qwen38-max` without sending its own `reasoning_effort` (`with_effort()` in `llm.py`).
 
-- Two requests run at a time, each with up to 262,144 tokens (131,072 with `--fast`).
-- Decode gets slower with context: about 4% per step at 126K and 7% at 250K, because the indexer scores every compressed row each step.
-- Every start downloads again: a Colab VM keeps nothing between sessions.
-- The model files come from third-party Hugging Face repos at pinned revisions. If one disappears, starts fail at the download step.
+Thinking is returned separately in `message.reasoning_content` (`--reasoning-format deepseek`), so a client can show or hide it without parsing tags.
+
+## What the local proxy does
+
+`llm.py` is stdlib only and does nothing heavy:
+
+- Holds the SSH tunnel to the VM, allocated with `colab ssh --proxy-mode` against a session `colab sessions` already lists. Starting a tunnel for a session that does not exist would silently create a new billable VM, so the code refuses to do that.
+- Starts the VM on the first request and stops it after `LLM_IDLE_MIN` idle minutes or `LLM_MAX_HOURS` hours. Requests that arrive during a start are held rather than refused; streaming requests get a `: starting gpu vm (N s)` comment every 5 s so clients do not time out.
+- Rewrites the `model` field's implied effort when needed, redacts the key from every log line, and answers `GET /v1/models` locally so listing models never starts the GPU.
+
+## Differences from the upstream DeepSeek project
+
+The upstream project runs a 249 GB mixture-of-experts model on a 96 GB G4 with a RAM disk, an expert cache, page pinning, RAM punching and 22 custom llama.cpp patches. None of that machinery applies to a dense 27B that fits in VRAM outright, so this fork deletes it: `vm/patches/`, `vm/mkpatch.py`, `vm/applypatch.py`, `vm/punch.py`, `vm/pin.c` and the profile tables are gone, and `pin.c` is no longer compiled. What remains is the downloader, the gate, and the lifecycle logic in `llm.py`.

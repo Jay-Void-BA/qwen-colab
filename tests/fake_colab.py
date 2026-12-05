@@ -33,7 +33,6 @@ def vm(name):
 
 def rewrite(cmd, name):
     """Maps VM paths into the fake VM dir and swaps gcc and boot.sh for harmless stand-ins; refuses anything else heavy."""
-    cmd = cmd.replace('gcc -shared -fPIC -O2 -o vm/libpin.so vm/pin.c -ldl -lpthread', 'cp vm/pin.c vm/libpin.so')
     cmd = cmd.replace('bash vm/boot.sh', '%s %s' % (sys.executable, os.path.join(TESTS, 'fake_boot.py')))
     cmd = cmd.replace('/content', os.path.join(vm(name), 'content')).replace('/root/', os.path.join(vm(name), 'root') + '/')
     if any(re.search(r'(^|[\s;&(])%s\b' % w, cmd) for w in REFUSE):
@@ -67,7 +66,7 @@ def main():
             print('[colab] Warning: failed to fetch compute-unit info: 401', file=sys.stderr)
             return 1
         print('Current balance: %s compute units\nUsage rate: %.2f/hr\nActive assignments: %d'
-              % (os.environ.get('FAKE_BALANCE', '300.00'), 6.5 * len(s), len(s)))
+              % (os.environ.get('FAKE_BALANCE', '300.00'), float(os.environ.get('FAKE_RATE', '9.00')), len(s)))
     elif cmd == 'sessions':
         if os.path.exists(os.path.join(D, 'sessions-fail')):
             print('[colab] Connection failed.', file=sys.stderr)
@@ -75,7 +74,7 @@ def main():
         if not s:
             print('[colab] No active sessions found on server.')
         for n in s:
-            print('[%s] fake-endpoint-%s | Hardware: NVIDIA G4 | Shape: Standard | Variant: GPU' % (n, n))
+            print('[%s] fake-endpoint-%s | Hardware: NVIDIA A100-SXM4-40GB | Shape: Standard | Variant: GPU' % (n, n))
     elif cmd == 'new':
         if os.environ.get('FAKE_ALLOC_REFUSED'):
             print('[colab] Allocation refused (precondition failed).', file=sys.stderr)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs uncensored DeepSeek-V4.1-Flash on a Google Colab G4 behind a local OpenAI-compatible endpoint; see README.md."""
+"""Runs uncensored Qwen3.8-27B on a Google Colab A100 behind a local OpenAI-compatible endpoint; see README.md."""
 import sys
 
 if sys.version_info < (3, 9):
@@ -13,14 +13,15 @@ USAGE = '''usage: python3 llm.py COMMAND [--fast]
   down          stop the GPU and the local endpoint
   status        endpoint state, Colab balance and session
   watch         live view: GPU on or off, idle countdown to the auto-stop, cost so far (up shows it too)
-  settings      change the saved defaults: image input, context, reasoning effort, idle stop, hard stop, uncensored
-  ask TEXT      send one question and stream the answer (--max for reasoning effort max)
+  settings      change the saved defaults: image input, context, reasoning effort, idle stop, hard stop
+  ask TEXT      send one question and stream the answer (--max for the top reasoning effort)
   opencode ...  start opencode with this endpoint configured, in any shell; arguments go to opencode
   logs          local log plus the GPU's boot timeline and server log
   setup         install and log in only, start nothing
   serve         run the endpoint in the foreground (Ctrl+C stops the GPU too)
-  --fast        this run only: text only, 131K context, the faster layout (118.7 instead of 105.6 tok/s)
+  --fast        this run only: text only, 32K context, a bigger ubatch
 env: LLM_PORT (18080) LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5) LLM_IMAGES (0|1) LLM_CONTEXT (4096-262144)
+     LLM_GPU (A100) LLM_DRAFT (1|0, FastMTP draft) LLM_DEPTH (3, drafted tokens)
      LLM_PROFILE (default|fast presets) LLM_BIND (127.0.0.1) LLM_ALLOC_TIMEOUT (180 seconds)
      HF_TOKEN (optional Hugging Face token for the downloads) LLM_YES=1 (answer yes to install prompts) LLM_BOOT_ENV ("K=V ...")
      LLM_LANG (en|zh) LLM_COLAB_AUTH (oauth2|adc) LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR
@@ -37,10 +38,11 @@ USAGE_ZH = '''用法  python3 llm.py 命令 [--fast]
   logs          查看本地日志、GPU 启动进度和服务日志
   setup         安装并登录 Colab CLI
   serve         在前台运行端点（Ctrl+C 停止 GPU）
-  --fast        本次使用纯文本、131K 上下文的快速配置
+  --fast        本次使用纯文本、32K 上下文的快速配置
 环境变量  LLM_LANG (zh|en) LLM_ALLOC_TIMEOUT (默认 180 秒) LLM_COLAB_AUTH (oauth2|adc)
           LLM_PORT (18080) LLM_IDLE_MIN (10) LLM_MAX_HOURS (6) LLM_MIN_BALANCE (5)
           LLM_IMAGES (0|1) LLM_CONTEXT (4096-262144) LLM_PROFILE (default|fast) LLM_BIND (127.0.0.1)
+          LLM_GPU (A100) LLM_DRAFT (1|0) LLM_DEPTH (3)
           HF_TOKEN LLM_YES LLM_BOOT_ENV LLM_SESSION LLM_COLAB LLM_STATE LLM_VM_DIR'''
 
 LANGUAGE = (os.environ.get('LLM_LANG') or os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
@@ -58,7 +60,37 @@ KEY_FILE, SSH_KEY = os.path.join(STATE, 'api_key'), os.path.join(STATE, 'id_ed25
 SESSION, LOCK, LOG = (os.path.join(STATE, f) for f in ('session.json', 'serve.lock', 'llm.log'))
 SETTINGS_FILE = os.path.join(STATE, 'settings.json')
 VM_DIR = os.path.abspath(os.environ.get('LLM_VM_DIR') or os.path.join(ROOT, 'vm'))
-DEFAULTS = {'images': True, 'context': 262144, 'effort': '50', 'idle_min': 10, 'max_hours': 6, 'uncensor': True}
+EFFORTS = ('low', 'medium', 'xhigh')
+# 131072 is the default and the safe point on a 40 GB card; 262144 is the model's native maximum and
+# needs almost all of the card, so it stays selectable but is warned about in the settings form
+MAX_CONTEXT = 262144
+DEFAULTS = {'images': True, 'context': 131072, 'effort': 'xhigh', 'idle_min': 10, 'max_hours': 6}
+
+
+def _clean_setting(key, value):
+    """Validates one saved value; returns None when it is unusable, so the default applies.
+
+    A settings.json written by an older model's version of this script is the real case here: effort
+    '50' or 'max' and a 262144 context are valid for other models but rejected by this one. Filtering
+    by key alone would pass them straight to llama-server and fail the boot.
+    """
+    try:
+        if key == 'images':
+            return value if isinstance(value, bool) else None
+        if key == 'context':
+            n = int(value)
+            return -(-n // 256) * 256 if 4096 <= n <= MAX_CONTEXT else None
+        if key == 'effort':
+            return value if value in EFFORTS else None
+        if key == 'idle_min':
+            n = float(value)
+            return int(n) if 1 <= n <= 120 else None
+        if key == 'max_hours':
+            n = float(value)
+            return int(n) if 1 <= n <= 24 else None
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 def load_settings():
@@ -67,11 +99,14 @@ def load_settings():
             saved = json.load(f)
     except (OSError, ValueError):
         saved = {}
-    return dict(DEFAULTS, **{k: v for k, v in saved.items() if k in DEFAULTS}) if isinstance(saved, dict) else dict(DEFAULTS)
+    if not isinstance(saved, dict):
+        return dict(DEFAULTS)
+    good = {k: v for k in DEFAULTS if (v := _clean_setting(k, saved.get(k))) is not None}
+    return dict(DEFAULTS, **good)
 
 
 SETTINGS = load_settings()
-NAME = os.environ.get('LLM_SESSION', 'llm-ds41')
+NAME = os.environ.get('LLM_SESSION', 'llm-qwen38')
 PORT = int(os.environ.get('LLM_PORT', '18080'))
 BIND = os.environ.get('LLM_BIND', '127.0.0.1')
 HOST = BIND if BIND not in ('', '0.0.0.0', '::') else '127.0.0.1'
@@ -86,30 +121,24 @@ BOOT_TIMEOUT, FAIL_COOLDOWN, KEEPALIVE_S, MAX_BODY, UPSTREAM_TIMEOUT = 1500, 60,
 COLAB_CLI = 'google-colab-cli==0.8.0'
 COLAB_AUTH = os.environ.get('LLM_COLAB_AUTH', 'oauth2').lower()
 COLAB_CHECK_TIMEOUT = 45
-G4_CU_PER_HOUR = 8.9
-# the two GPU memory layouts measured on the G4: 'default' fits images and 262K per request, 'fast' text only up to 131K
-LAYOUTS = {'default': {'UBATCH': '2048', 'MOE_CACHE_MIB': '70430', 'DYN': '110', 'DMA': '0', 'SPEED': '105.6'},
-           'fast': {'UBATCH': '3072', 'MOE_CACHE_MIB': '74231', 'DYN': '166', 'DMA': '1', 'SPEED': '118.7'}}
+GPU = os.environ.get('LLM_GPU', 'A100')  # Colab A100 40GB; --gpu also accepts T4, L4, G4, H100
+# one request slot on the A100 40GB; 'fast' trades context for a bigger ubatch
+LAYOUTS = {'default': {'UBATCH': '512', 'SLOTS': '1'}, 'fast': {'UBATCH': '1024', 'SLOTS': '1'}}
 CONTEXTS = {'32k': 32768, '64k': 65536, '128k': 131072, '131k': 131072, '256k': 262144, '262k': 262144}
-BOOT_KEYS = ('CTX', 'UBATCH', 'MMPROJ', 'MOE_CACHE_MIB', 'DYN', 'DMA', 'DRAFT', 'UNCENSOR', 'WORKERS')
+BOOT_KEYS = ('CTX', 'UBATCH', 'MMPROJ', 'SLOTS', 'DRAFT', 'DEPTH', 'WORKERS', 'EFFORT')
 VM_PORT = 18080
 NO_WINDOW, DETACHED, NEW_GROUP, BREAKAWAY = 0x08000000, 0x00000008, 0x00000200, 0x01000000
 CHILD_FLAGS = NO_WINDOW if IS_WIN else 0
 CHILD_ENV = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
 HOP = {'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
        'content-length', 'host', 'accept-encoding', 'expect', 'server', 'date'}
-STEPS = (('encoder', r'image encoder fetched', tr('image encoder downloaded (1 GB)', '已下载图像编码器（1 GB）')),
-         ('patch', r'uncensor patch fetched', tr('uncensored tensors downloaded (1.7 GB)', '已下载无审查版张量（1.7 GB）')),
-         ('draft', r'draft fetched', tr('draft model downloaded (8 GB)', '已下载草稿模型（8 GB）')),
-         ('model', r'backbone fetched', tr('model downloaded (138 GB)', '已下载主模型（138 GB）')),
+STEPS = (('encoder', r'image encoder fetched', tr('image encoder downloaded (0.9 GB)', '已下载图像编码器（0.9 GB）')),
+         ('draft', r'draft fetched', tr('FastMTP draft downloaded (0.9 GB)', '已下载 FastMTP 草稿模型（0.9 GB）')),
+         ('model', r'backbone fetched', tr('model downloaded (18 GB)', '已下载主模型（18 GB）')),
          ('build', r'llama\.cpp built', tr('llama.cpp built', 'llama.cpp 构建完成')),
          ('loaded', r'healthy', tr('model loaded onto the GPU', '模型已加载至 GPU')),
-         ('pinned', r'pin: ', tr('RAM freed, cold experts pinned', '已释放内存并锁定冷专家权重')),
-         ('engram', r'engram done', tr('Engram table loaded (110 GB)', 'Engram 表加载完成（110 GB）')),
          ('warm', r'first token', tr('warmup answer done', '预热完成')))
 LATER = (('loaded', tr('loading the model onto the GPU', '正在将模型加载至 GPU')),
-         ('pinned', tr('freeing RAM and pinning experts', '正在释放内存并锁定专家权重')),
-         ('engram', tr('loading the Engram table (110 GB)', '正在加载 Engram 表（110 GB）')),
          ('warm', tr('warming up', '正在预热')))
 ECHO, TTY, COLOR = [True], [False], [False]
 _log_lock = threading.Lock()
@@ -149,6 +178,8 @@ def mmss(seconds):
 
 
 def units(cu):
+    if cu is None:
+        return tr('cost unknown', '费用未知')
     return tr('about %s compute units', '约 %s 计算单元') % ('%.2f' % cu if cu < 1 else '%.1f' % cu)
 
 
@@ -256,12 +287,12 @@ def short_context(n):
 
 def choice():
     """Image input and context per request in effect: LLM_PROFILE or --fast presets, then LLM_IMAGES and LLM_CONTEXT, then the settings."""
-    images, context = bool(SETTINGS['images']), context_value(SETTINGS['context']) or 262144
+    images, context = bool(SETTINGS['images']), context_value(SETTINGS['context']) or 131072
     preset = os.environ.get('LLM_PROFILE')
     if preset:
         if preset not in LAYOUTS:
             sys.exit(tr('unknown LLM_PROFILE %r (use default or fast)', '无法识别 LLM_PROFILE %r，请使用 default 或 fast') % preset)
-        images, context = (True, 262144) if preset == 'default' else (False, 131072)
+        images, context = (True, 131072) if preset == 'default' else (False, 32768)
     if os.environ.get('LLM_IMAGES'):
         images = os.environ['LLM_IMAGES'] == '1'
     if os.environ.get('LLM_CONTEXT'):
@@ -282,15 +313,15 @@ def describe(images, context):
 
 
 def model_efforts():
-    return (('ds41', str(SETTINGS['effort'])), ('ds41-max', 'max'))
+    # qwen38-max is the highest level this template accepts, which is xhigh (it has no 'max')
+    return (('qwen38', str(SETTINGS['effort'])), ('qwen38-max', 'xhigh'))
 
 
 def profile():
-    """Boot values for the chosen images and context; CTX is the total of the 2 request slots."""
+    """Boot values for the chosen images and context; CTX is the total of all request slots."""
     images, context = choice()
     lay = LAYOUTS[layout(images, context)]
-    return {'CTX': str(2 * context), 'UBATCH': lay['UBATCH'], 'MMPROJ': '1' if images else '0', 'MOE_CACHE_MIB': lay['MOE_CACHE_MIB'],
-            'DYN': lay['DYN'], 'DMA': lay['DMA']}
+    return {'CTX': str(int(lay['SLOTS']) * context), 'UBATCH': lay['UBATCH'], 'MMPROJ': '1' if images else '0', 'SLOTS': lay['SLOTS']}
 
 
 COLAB = colab_cmd()
@@ -592,10 +623,12 @@ def stop_cloud(s, reason):
     bal = usage()[0] if active is not None else None
     # Colab books usage minutes late, so the cost comes from the running time, not from the balance
     ran = time.time() - s['t0'] if s.get('t0') else None
-    cu = ran / 3600 * G4_CU_PER_HOUR if ran is not None else None
+    rate = _cache.get('rate') or (s or {}).get('rate')
+    cu = ran / 3600 * rate if ran is not None and rate else None
     status = {True: 'STILL ACTIVE', False: 'stopped', None: 'status unknown'}[active]
-    log('down (%s): session %s, balance %s CU%s' % (reason, status, bal,
-                                                  ', ran %s, about %.2f CU' % (mmss(ran), cu) if ran is not None else ''))
+    spent = ', ran %s, %s' % (mmss(ran), units(cu)) if ran is not None and cu is not None else (
+        ', ran %s' % mmss(ran) if ran is not None else '')
+    log('down (%s): session %s, balance %s CU%s' % (reason, status, bal, spent))
     _cache['stopped'] = (cu, ran)
     if still:
         s['stopping'] = True
@@ -614,7 +647,7 @@ def vm_files():
 
 
 def missing_vm_files():
-    """Files that boot.sh, serve.sh, build.sh or patches/series name but vm/ lacks; a start is refused before allocation."""
+    """Files that boot.sh, serve.sh or build.sh name but vm/ lacks; a start is refused before allocation."""
     have, refs = set(vm_files()), set()
     for f in ('boot.sh', 'serve.sh', 'build.sh'):
         try:
@@ -622,10 +655,7 @@ def missing_vm_files():
                 refs |= set(re.findall(r'(?:\$V|/content/vm)/([\w.-]+\.(?:py|sh|txt|c))\b', fh.read()))
         except OSError:
             refs.add(f)
-    refs |= {f for f in ('boot.sh', 'serve.sh', 'build.sh', 'patches/series')}
-    if 'patches/series' in have:
-        with open(os.path.join(VM_DIR, 'patches', 'series'), encoding='utf-8') as fh:
-            refs |= {'patches/' + l.strip() for l in fh if l.strip() and not l.startswith('#')}
+    refs |= {'boot.sh', 'serve.sh', 'build.sh'}
     return sorted(r for r in refs if r not in have and '$' not in r)
 
 
@@ -646,7 +676,8 @@ def build_bundle(path):
 
 
 def boot_vars():
-    env = dict(profile(), UNCENSOR='1' if SETTINGS['uncensor'] else '0')
+    # EFFORT is the server-side default the chat template reads; the proxy only rewrites it for qwen38-max
+    env = dict(profile(), EFFORT=str(SETTINGS['effort']))
     env.update({k: os.environ[k] for k in BOOT_KEYS if k in os.environ})
     for kv in os.environ.get('LLM_BOOT_ENV', '').split():
         k, sep, v = kv.partition('=')
@@ -665,7 +696,6 @@ def boot_env():
 
 def boot_cmd(envs):
     return ('cd /content && umask 077 && tar xzf bundle.tgz && rm -f bundle.tgz && chmod 700 secrets && chmod 600 secrets/* && '
-            'gcc -shared -fPIC -O2 -o vm/libpin.so vm/pin.c -ldl -lpthread && '
             'mkdir -p res && (%s setsid nohup bash vm/boot.sh > res/boot.out 2>&1 < /dev/null &) && echo BOOT_STARTED' % envs)
 
 
@@ -916,7 +946,8 @@ class Manager:
             deadline = self.allocation_deadline
             if deadline is None:
                 return tr('checking Colab session and balance', '正在检查 Colab 会话与余额')
-            return tr('allocating a G4 GPU (%s left)', '正在分配 G4 GPU（剩余 %s）') % mmss(math.ceil(deadline - time.monotonic()))
+            return tr('allocating a %s GPU (%s left)', '正在分配 %s GPU（剩余 %s）') % (
+                GPU, mmss(math.ceil(deadline - time.monotonic())))
         if 'uploaded' not in done:
             return tr('uploading the boot files', '正在上传启动文件')
         todo = [w for k, w in (('model', tr('downloading the model', '正在下载模型')),
@@ -969,6 +1000,7 @@ class Manager:
             if not os.path.exists(p):
                 raise StartError(tr('missing %s; run: %s setup', '找不到 %s。请运行 %s setup。') % (p, cli()))
         bal, rate = usage()
+        _cache['rate'] = rate
         if bal is None:
             raise StartError(tr('The Colab CLI cannot read your balance. Run %s setup to check authentication.',
                                 'Colab CLI 无法读取余额。请运行 %s setup 检查登录状态。') % cli())
@@ -978,7 +1010,7 @@ class Manager:
         self._check_stop()
         t0 = time.time()
         s = {'name': NAME, 'started': time.strftime('%Y-%m-%dT%H:%M:%S'), 'balance_start': bal, 't0': t0, 'stages': {}, 'serve': me(),
-             'choice': list(choice())}
+             'choice': list(choice()), 'rate': rate}
         save_session(s)
         s['watchdog'] = spawn_watchdog(t0)
         save_session(s)
@@ -986,16 +1018,16 @@ class Manager:
         log('up: %s, balance %.2f CU, hard stop after %.1f h, idle stop after %.1f min' % (describe(*choice()), bal, MAX_HOURS, IDLE_MIN))
         # The Colab CLI retries transient failures using the same assignment ID.
         self.allocation_deadline = time.monotonic() + timeout
-        rc, out = colab(['new', '-s', NAME, '--gpu', 'G4'], timeout)
+        rc, out = colab(['new', '-s', NAME, '--gpu', GPU], timeout)
         self._check_stop()
         if rc == 124:
-            raise StartError(tr('G4 allocation timed out after %g s (LLM_ALLOC_TIMEOUT)',
-                                '等待 G4 分配超过 %g 秒（LLM_ALLOC_TIMEOUT）') % timeout)
+            raise StartError(tr('%s allocation timed out after %g s (LLM_ALLOC_TIMEOUT)',
+                                '等待 %s 分配超过 %g 秒（LLM_ALLOC_TIMEOUT）') % (GPU, timeout))
         if rc or 'READY' not in out:
-            raise StartError(tr('no G4 GPU from Colab. ', 'Colab G4 分配失败。') + colab_error(rc, out))
+            raise StartError(tr('no %s GPU from Colab. ', 'Colab %s 分配失败。') % GPU + colab_error(rc, out))
         self._stage(s, 'allocated', t0)
-        log('G4 allocated after %.0f s' % s['stages']['allocated'])
-        self.steps.append(('allocated', time.time(), tr('G4 GPU allocated', 'G4 GPU 分配完成')))
+        log('%s allocated after %.0f s' % (GPU, s['stages']['allocated']))
+        self.steps.append(('allocated', time.time(), tr('%s GPU allocated', '%s GPU 分配完成') % GPU))
         bundle = os.path.join(STATE, 'bundle.tgz')
         try:
             build_bundle(bundle)
@@ -1186,13 +1218,14 @@ class Manager:
             state = 'ready (tunnel reconnecting)' if self.state == 'ready' and not self.tunnel_ok else self.state
             ran = time.time() - s['t0'] if s.get('t0') and self.state != 'off' else None
             return {'state': state, 'stage': self.activity() if self.state == 'starting' else '', 'session': NAME, 'active': self.active,
-                    'served': self.served, 'ran': ran, 'cu': ran / 3600 * G4_CU_PER_HOUR if ran is not None else None,
+                    'served': self.served, 'ran': ran,
+                    'cu': ran / 3600 * _cache['rate'] if ran is not None and _cache.get('rate') else None,
                     'last_stop': self.last_stop, 'idle_s': round(time.time() - self.last_activity), 'idle_stop_min': IDLE_MIN, 'max_hours': MAX_HOURS,
                     'started': s.get('started'), 'stages': s.get('stages'), 'last_error': self.fail_msg or None, 'pid': os.getpid()}
 
 
 def with_effort(body):
-    """The model name ds41-max means reasoning effort max for clients that do not send reasoning_effort themselves."""
+    """The model name qwen38-max means the top reasoning effort for clients that cannot send reasoning_effort."""
     try:
         req = json.loads(body)
     except ValueError:
@@ -1200,7 +1233,7 @@ def with_effort(body):
     if not isinstance(req, dict) or req.get('reasoning_effort') is not None:
         return body
     effort = dict(model_efforts()).get(req.get('model'))
-    if effort is None or effort == '50':
+    if effort is None or effort == SETTINGS['effort']:
         return body
     req['reasoning_effort'] = effort
     return json.dumps(req).encode()
@@ -1302,7 +1335,8 @@ class Handler(BaseHTTPRequestHandler):
     def models(self):
         info = profile()
         return {'object': 'list', 'data': [{'id': m, 'object': 'model', 'owned_by': 'llm.py', 'created': 0, 'reasoning_effort': e,
-                                            'context_length': int(info['CTX']) // 2, 'image_input': info['MMPROJ'] == '1'} for m, e in model_efforts()]}
+                                            'context_length': int(info['CTX']) // max(1, int(info['SLOTS'])),
+                                            'image_input': info['MMPROJ'] == '1'} for m, e in model_efforts()]}
 
     def route(self, body):
         mgr, path = self.server.mgr, self.path.split('?')[0]
@@ -1570,9 +1604,13 @@ def confirm(question):
 
 
 def effort_value(text):
-    """A reasoning effort DeepSeek V4.1 accepts: 1-100, low (50), high (75) or max; None otherwise."""
+    """A reasoning effort the Qwen3.8 chat template accepts: low, medium or xhigh; None otherwise.
+
+    The template raises for anything else, so 'high' and 'max' are not allowed here even though
+    other models use them. xhigh is this template's highest level.
+    """
     t = str(text).strip().lower()
-    return t if t in ('low', 'high', 'max') or (t.isdigit() and 1 <= int(t) <= 100) else None
+    return t if t in EFFORTS else None
 
 
 def number(text, low, high):
@@ -1605,18 +1643,20 @@ def yes_no(text):
 
 
 def speed_note(images, context):
-    """What the chosen pair runs at, and why a smaller context alone is not faster."""
-    note = tr('about %s tok/s', '约 %s token/秒') % LAYOUTS[layout(images, context)]['SPEED']
-    if images:
-        return note + tr(' · smaller contexts work but are not faster', ' · 图像模式使用同一套显存布局')
-    return note + ('' if context <= 131072 else tr(' · text only up to 131K runs at %s tok/s',
-                                                   ' · 131K 以下纯文本约 %s token/秒') % LAYOUTS['fast']['SPEED'])
+    """Which memory layout the pair picks and what that trades off; no benchmark numbers are claimed."""
+    note = tr('%s context per request', '每请求 %s 上下文') % short_context(context)
+    if context > 131072:
+        # 131072 costs ~8 GiB of KV, 262144 ~16 GiB, on top of 16.7 GiB of weights: it fits, but barely
+        return note + tr(' · about 16 GB of KV cache: fits the 40 GB card, but little room is left',
+                         ' · KV cache 约 16 GB，40 GB 显存能放下但余量很小')
+    if not images:
+        return note + tr(' · text only, the fast layout', ' · 纯文本，使用快速布局')
+    return note + tr(' · image input needs the projector in VRAM', ' · 图像输入需额外加载视觉投影器')
 
 
 def settings_summary():
     return ' · '.join((describe(*choice()), tr('effort %s', '推理强度 %s') % SETTINGS['effort'],
-                       tr('idle stop %g min', '空闲 %g 分钟停止') % IDLE_MIN, tr('hard stop %g h', '最长 %g 小时') % MAX_HOURS,
-                       tr('uncensored', '无审查版模型') if SETTINGS['uncensor'] else tr('original model', '原始模型')))
+                       tr('idle stop %g min', '空闲 %g 分钟停止') % IDLE_MIN, tr('hard stop %g h', '最长 %g 小时') % MAX_HOURS))
 
 
 def choose_settings(force=False):
@@ -1638,14 +1678,12 @@ def choose_settings(force=False):
     old, new = SETTINGS, dict(SETTINGS)
     new['images'] = pick(tr('Images', '图像'), tr('image input, y or n', '开启图像输入？是/否'), 'y' if old['images'] else 'n', yes_no)
     new['context'] = pick(tr('Context', '上下文'), tr('32K, 64K, 131K or 262K', '32K、64K、131K 或 262K'),
-                          short_context(context_value(old['context']) or 262144), context_value)
+                          short_context(context_value(old['context']) or 131072), context_value)
     print('  %s%s' % (' ' * 12, paint(speed_note(new['images'], new['context']), 'dim')))
-    new['effort'] = pick(tr('Effort', '推理强度'), tr('ds41: 1-100, low, high, max', 'ds41 可用 1–100、low、high、max'),
+    new['effort'] = pick(tr('Effort', '推理强度'), tr('qwen38: low, medium, xhigh', 'qwen38 可用 low、medium、xhigh'),
                          old['effort'], effort_value)
     new['idle_min'] = pick(tr('Idle stop', '空闲停止'), tr('minutes, 1-120', '分钟数，1–120'), old['idle_min'], lambda t: number(t, 1, 120))
     new['max_hours'] = pick(tr('Hard stop', '最长运行'), tr('hours, 1-24', '小时数，1–24'), old['max_hours'], lambda t: number(t, 1, 24))
-    new['uncensor'] = pick(tr('Model', '模型'), tr('y uncensored, n original', '输入是使用无审查版，输入否使用原始模型'),
-                           'y' if old['uncensor'] else 'n', yes_no)
     with open(SETTINGS_FILE, 'w') as f:
         json.dump(new, f, indent=2)
     SETTINGS.update(new)
@@ -1810,9 +1848,9 @@ def setup():
     if not os.path.exists(KEY_FILE):
         fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_BINARY', 0), 0o600)
         with os.fdopen(fd, 'wb') as f:
-            f.write(('sk-ds41-' + secrets.token_hex(24) + '\n').encode())
+            f.write(('sk-qwen38-' + secrets.token_hex(24) + '\n').encode())
     if not os.path.exists(SSH_KEY):
-        rc, out = run([find_tool('ssh-keygen'), '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-ds41', '-f', SSH_KEY], 30)
+        rc, out = run([find_tool('ssh-keygen'), '-q', '-t', 'ed25519', '-N', '', '-C', 'llm-qwen38', '-f', SSH_KEY], 30)
         if rc:
             sys.exit(tr('ssh-keygen failed: ', 'ssh-keygen 执行失败。') + out)
     write_opencode()
@@ -1822,15 +1860,16 @@ def setup():
 def write_opencode(port=PORT):
     info = profile()
     image = {'attachment': True, 'modalities': {'input': ['text', 'image'], 'output': ['text']}} if info['MMPROJ'] == '1' else {}
-    models = {m: dict({'name': 'DeepSeek-V4.1-Flash uncensored, reasoning effort %s' % e, 'tool_call': True, 'reasoning': True,
+    models = {m: dict({'name': 'Qwen3.8-27B uncensored, reasoning effort %s' % e, 'tool_call': True, 'reasoning': True,
                        'interleaved': {'field': 'reasoning_content'}, 'options': {'reasoningEffort': e},
-                       'limit': {'context': int(info['CTX']) // 2, 'output': 32768}}, **image) for m, e in model_efforts()}
+                       'limit': {'context': int(info['CTX']) // max(1, int(info['SLOTS'])), 'output': 32768}}, **image)
+              for m, e in model_efforts()}
     cfg = {'$schema': 'https://opencode.ai/config.json',
-           'provider': {'ds41': {'npm': '@ai-sdk/openai-compatible', 'name': 'DeepSeek-V4.1-Flash on Colab',
+           'provider': {'qwen38': {'npm': '@ai-sdk/openai-compatible', 'name': 'Qwen3.8-27B on Colab',
                                  'options': {'baseURL': 'http://%s:%d/v1' % (HOST, port), 'apiKey': '{file:%s}' % KEY_FILE.replace('\\', '/'),
                                              'headerTimeout': 1800000, 'chunkTimeout': 900000},
                                  'models': models}},
-           'model': 'ds41/ds41', 'small_model': 'ds41/ds41'}
+           'model': 'qwen38/qwen38', 'small_model': 'qwen38/qwen38'}
     with open(os.path.join(STATE, 'opencode.json'), 'w') as f:
         json.dump(cfg, f, indent=2)
 
@@ -1839,11 +1878,10 @@ def endpoint_info(port, bal=None):
     info, me_cmd = profile(), cli()
     images = tr('on', '开启') if info['MMPROJ'] == '1' else tr('off', '关闭')
     rows = ((tr('Base URL', '端点地址'), 'http://%s:%d/v1' % (HOST, port)), (tr('API key', 'API 密钥'), api_key()),
-            (tr('Models', '模型'), tr('ds41 (effort %s) · ds41-max (effort max)', 'ds41（推理强度 %s） · ds41-max（推理强度 max）')
-             % SETTINGS['effort']),
-            (tr('Context', '上下文'), tr('%s tokens per request · image input %s · about %s tok/s',
-                                     '每个请求 %s 个 token · 图像输入%s · 约 %s token/秒') % (
-                '{:,}'.format(int(info['CTX']) // 2), images, LAYOUTS[layout(*choice())]['SPEED'])))
+            (tr('Models', '模型'), tr('qwen38 (effort %s) · qwen38-max (effort xhigh)',
+                                     'qwen38（推理强度 %s） · qwen38-max（推理强度 xhigh）') % SETTINGS['effort']),
+            (tr('Context', '上下文'), tr('%s tokens per request · image input %s', '每个请求 %s 个 token · 图像输入%s') % (
+                '{:,}'.format(int(info['CTX']) // max(1, int(info['SLOTS']))), images)))
     print()
     for name, value in rows:
         print('  %-10s %s' % (name, paint(value, 'bold')))
@@ -1853,8 +1891,11 @@ def endpoint_info(port, bal=None):
                         (tr('Stop', '停止'), me_cmd + ' down')):
         print('  %-10s %s' % (name, paint(value, 'cyan')))
     balance = tr(' · balance %.1f', ' · 余额 %.1f') % bal if bal is not None else ''
-    print('\n' + paint(tr('  About %.0f compute units per hour%s · stops after %s without requests',
-                          '  每小时约 %.0f 计算单元%s · 空闲 %s 后停止') % (G4_CU_PER_HOUR, balance, minutes(IDLE_MIN)), 'dim'))
+    rate = _cache.get('rate') or (load_session() or {}).get('rate')
+    spending = tr('%.2f compute units per hour', '每小时 %.2f 计算单元') % rate if rate else \
+        tr('your plan bills this GPU hourly', '该 GPU 按小时计费')
+    print('\n' + paint(tr('  %s%s · stops after %s without requests',
+                          '  %s%s · 空闲 %s 后停止') % (spending, balance, minutes(IDLE_MIN)), 'dim'))
 
 
 def stopped_note(kind, rest):
@@ -1868,13 +1909,12 @@ def stopped_note(kind, rest):
 
 def cmd_setup():
     bal = setup()
-    print(tr('Setup done. Colab balance: %.1f compute units, about %.0f GPU hours.',
-             '配置完成。Colab 余额为 %.1f 计算单元，约可运行 GPU %.0f 小时。') % (bal, bal / G4_CU_PER_HOUR))
+    print(tr('Setup done. Colab balance: %.1f compute units.', '配置完成。Colab 余额为 %.1f 计算单元。') % bal)
     print(tr('Next: %s up', '运行 %s up 启动') % cli())
 
 
 def cmd_up():
-    print(paint(tr('DeepSeek V4.1 Flash on Colab', '在 Colab 上运行 DeepSeek V4.1 Flash'), 'bold') + '\n')
+    print(paint(tr('Qwen3.8-27B on Colab', '在 Colab 上运行 Qwen3.8-27B'), 'bold') + '\n')
     held = serve_running()
     bal = None
     if held and held.get('choice') != list(choice()):
@@ -1897,7 +1937,7 @@ def cmd_up():
             time.sleep(0.3)
             held = serve_running()
     conn, r = control_call(held['port'], '/_llm/up', {}, 120)
-    kind, rest = follow(r, paint(tr('Starting a Colab G4 GPU', '正在启动 Colab G4 GPU'), 'bold'))
+    kind, rest = follow(r, paint(tr('Starting a Colab %s GPU', '正在启动 Colab %s GPU') % GPU, 'bold'))
     conn.close()
     if kind != 'READY':
         print(paint(tr('Start failed: ', '启动失败。') + (rest or tr('the local endpoint closed the connection', '本地端点已断开连接')), 'red'))
@@ -1957,7 +1997,7 @@ def cmd_status():
                          '%s，空闲 %s（上限 %s），处理了 %d 个请求%s，运行 %s，%s') % (
                     tr(state, ready), mmss(st['idle_s']), minutes(st['idle_stop_min']), st['served'],
                     '' if CHINESE or st['served'] == 1 else 's',
-                    mmss(st['ran'] or 0), units(st['cu'] or 0))
+                    mmss(st['ran'] or 0), units(st.get('cu')))
             rows += [(endpoint_label, 'http://%s:%d/v1 · %s' % (HOST, held['port'], describe(*held['choice']) if held.get('choice') else '')),
                      ('GPU', gpu)]
             if st.get('last_error'):
@@ -2008,7 +2048,7 @@ def cmd_ask(words):
     held = serve_running()
     if not held:
         sys.exit(tr('The endpoint is not running. Start it first: %s up', '端点未运行。请先运行 %s up。') % cli())
-    model = 'ds41-max' if '--max' in words else 'ds41'
+    model = 'qwen38-max' if '--max' in words else 'qwen38'
     body = {'model': model, 'stream': True, 'messages': [{'role': 'user', 'content': ' '.join(w for w in words if w != '--max') or 'Hello!'}]}
     conn, r = http_call(held['port'], 'POST', '/v1/chat/completions', json.dumps(body).encode(),
                         {'Authorization': 'Bearer ' + api_key(), 'Content-Type': 'application/json'}, UPSTREAM_TIMEOUT, HOST)

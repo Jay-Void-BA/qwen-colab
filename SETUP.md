@@ -4,7 +4,7 @@ Everything beyond the quick start: each platform, the commands, connecting apps,
 
 ## What you need
 
-- **Google AI Pro or Colab Pro.** Google AI Pro includes 200 Colab compute units every month, Colab Pro 100. The script uses Colab's G4 GPU (96 GB of VRAM, 190 GB of RAM) at about 9 units per hour, so that is about 22 or 11 GPU hours a month. Pay-as-you-go units work too.
+- **A Colab plan with A100 access.** The script asks Colab for the **A100 (40 GB of VRAM)**. How many compute units that costs per hour depends on your plan; check `python3 llm.py status`, which prints the rate the Colab CLI reports. Pay-as-you-go units work too.
 - **Python 3.9 or newer.** `llm.py` uses only the standard library.
 - **An OpenSSH client** (`ssh`, `ssh-keygen`). It's built into macOS, Windows 10/11 and most Linux desktops.
 - **Google's Colab CLI** (`google-colab-cli` 0.8.0). `llm.py` uses an installed `colab` or offers to install 0.8.0 with uv or pipx. The Colab CLI package requires Python 3.12 or newer. [uv](https://docs.astral.sh/uv/)
@@ -54,12 +54,12 @@ Set `LLM_COLAB_AUTH=adc` if Application Default Credentials with the Colab scope
 | Command | What it does |
 | --- | --- |
 | `python3 llm.py up` | Set up if needed, start the GPU, wait until it serves, print base URL, API key and models, then show the live status (Ctrl+C closes the view). The endpoint keeps running in the background. |
-| `python3 llm.py up --fast` | Same, for this run text only with 131K context: the faster layout, about 12% faster decode. |
+| `python3 llm.py up --fast` | Same, for this run text only with a 32K context: drops the vision projector to free memory. |
 | `python3 llm.py down` | Stop the GPU and the background endpoint. |
 | `python3 llm.py status` | Endpoint state, Colab balance and session, base URL and key. |
 | `python3 llm.py watch` | The live status again: GPU running or off, countdown to the automatic stop, cost so far. |
 | `python3 llm.py settings` | Change the saved defaults. |
-| `python3 llm.py ask "question"` | Send one question and stream the answer. `--max` uses `ds41-max`. |
+| `python3 llm.py ask "question"` | Send one question and stream the answer. `--max` uses `qwen38-max`. |
 | `python3 llm.py opencode [folder]` | Start opencode connected to the endpoint, in any shell. |
 | `python3 llm.py logs` | Local log plus the VM's boot timeline and the server log. |
 | `python3 llm.py serve` | Run the endpoint in the foreground. The GPU starts on the first request; Ctrl+C stops it. |
@@ -69,13 +69,13 @@ To switch image input or context, run `down`, then `up` (or `up --fast`).
 
 ## What happens on `up`
 
-When a G4 is available, the first answer usually takes about 4 minutes from `up`.
+When an A100 is available, the first answer usually takes about 2-3 minutes from `up`.
 
-1. Colab allocates a G4 VM. The terminal shows the time left for allocation, which defaults to 3 minutes.
+1. Colab allocates an A100 VM. The terminal shows the time left for allocation, which defaults to 3 minutes.
 2. `llm.py` uploads `vm/` and your API key, and starts `vm/boot.sh` there.
-3. In parallel, the VM downloads the model from Hugging Face (138 GB of weights, 8 GB draft model, 1 GB image encoder, at about 3.5 GB/s), fetches AtomicChat's 82 uncensored tensors, and builds llama.cpp with the patches in `vm/patches/`.
-4. The server loads. Weights already copied to the GPU are freed from RAM, the cold experts are pinned for fast copies, and the 110.6 GB Engram table streams in.
-5. Only after a warmup answer does the VM open its port, so no request ever reaches a half-loaded model.
+3. In parallel, the VM downloads the 17.9 GB target quant, the 0.9 GB FastMTP draft and (with image input on) the 0.9 GB vision projector, then verifies each file's size and sha256 against the values published in the model's `SHA256SUMS`.
+4. It builds llama.cpp at the commit the model card pins, applying the FastMTP patch that ships with the model.
+5. The server loads onto the GPU, and only after a warmup answer does the VM open its port, so no request ever reaches a half-loaded model.
 
 Requests sent while the GPU starts are held, not refused. Streaming requests get a `: starting gpu vm (N s)` comment every 5 seconds so clients don't time out.
 
@@ -85,8 +85,8 @@ Base URL `http://127.0.0.1:18080/v1`, API key from `state/api_key` (also shown b
 
 | Model name | Reasoning effort | Use it for |
 | --- | --- | --- |
-| `ds41` | 50 | everyday work, faster answers |
-| `ds41-max` | max | hard problems; it thinks much longer |
+| `qwen38` | `xhigh` (default) | everyday work with full reasoning |
+| `qwen38-max` | `xhigh` | the template's top level; same as setting effort to xhigh on `qwen38` |
 
 A `reasoning_effort` field in the request overrides both. The reasoning arrives separately in `reasoning_content`.
 
@@ -94,7 +94,7 @@ A `reasoning_effort` field in the request overrides both. The reasoning arrives 
 ```bash
 curl http://127.0.0.1:18080/v1/chat/completions \
   -H "Authorization: Bearer $(cat state/api_key)" -H "Content-Type: application/json" \
-  -d '{"model": "ds41", "messages": [{"role": "user", "content": "Hello!"}]}'
+  -d '{"model": "qwen38", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
 **Python (`pip install openai`)**
@@ -102,7 +102,7 @@ curl http://127.0.0.1:18080/v1/chat/completions \
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:18080/v1", api_key=open("state/api_key").read().strip())
-reply = client.chat.completions.create(model="ds41", messages=[{"role": "user", "content": "Hello!"}])
+reply = client.chat.completions.create(model="qwen38", messages=[{"role": "user", "content": "Hello!"}])
 print(reply.choices[0].message.content)
 ```
 
@@ -110,7 +110,7 @@ print(reply.choices[0].message.content)
 
 **opencode:** `python3 llm.py opencode [project folder]` starts opencode with the generated config: both models, tool calling, the right context limit, images when image input is on. It works the same in bash, PowerShell and cmd. To use the endpoint from your own opencode config instead, copy the `provider` block from `state/opencode.json` into it.
 
-**Other apps** (Open WebUI, Continue, LibreChat, Chatbox, ...): add an "OpenAI-compatible" provider with the base URL, the key and the model name `ds41` or `ds41-max`. Listing models (`GET /v1/models`) is answered locally and never starts the GPU; only a real request does.
+**Other apps** (Open WebUI, Continue, LibreChat, Chatbox, ...): add an "OpenAI-compatible" provider with the base URL, the key and the model name `qwen38` or `qwen38-max`. Listing models (`GET /v1/models`) is answered locally and never starts the GPU; only a real request does.
 
 **Other devices.** By default the endpoint listens on 127.0.0.1 only. The safe way to reach it from another machine is an SSH tunnel to the computer running `llm.py` (`ssh -L 18080:127.0.0.1:18080 you@that-computer`) or a VPN such as Tailscale. `LLM_BIND=0.0.0.0` opens it on your network directly. The traffic is then plain HTTP, so anyone on that network can read the key.
 
@@ -120,12 +120,11 @@ The first `up` asks for these and saves them in `state/settings.json`; `python3 
 
 | Setting | Default | Choices |
 | --- | --- | --- |
-| Images | on | image input on or off |
-| Context | 262K | tokens per request: 32K, 64K, 131K, 262K or any number from 4,096 to 262,144. Text only up to 131K runs on the faster measured memory layout (118.7 tok/s); everything else on the 262K-with-images layout (105.6 tok/s). A smaller context works but is not faster, because only these two layouts are measured. |
-| Reasoning effort of `ds41` | 50 | 1-100, `low` (50), `high` (75) or `max`. `ds41-max` always uses max. A request's own `reasoning_effort` wins. |
+| Images | on | image input on or off; on loads the 0.9 GB vision projector |
+| Context | 131K | tokens per request: 32K, 64K, 131K, 262K or any number from 4,096 to 262,144. This is the main memory knob: 128K costs about 8 GB of KV cache, 256K about 16 GB, on a 40 GB card that also holds 17.9 GB of weights. |
+| Reasoning effort of `qwen38` | `xhigh` | `low`, `medium` or `xhigh`. This template rejects anything else, including `high` and `max`. `qwen38-max` always uses `xhigh`. A request's own `reasoning_effort` wins. |
 | Idle stop | 10 minutes | 1-120 minutes without requests, then the GPU stops |
 | Hard stop | 6 hours | 1-24 hours, then the GPU stops whatever happens |
-| Uncensored | yes | no = ISTA-DASLab's original tensors |
 
 Without a terminal (scripts, agents) nothing is asked and the saved values or defaults apply. Environment variables override the saved values for one run, for example `LLM_IDLE_MIN=30 python3 llm.py up`:
 
@@ -135,24 +134,25 @@ Without a terminal (scripts, agents) nothing is asked and the saved values or de
 | `LLM_IDLE_MIN` | saved idle stop | minutes without requests before the GPU stops |
 | `LLM_MAX_HOURS` | saved hard stop | hard stop after this many hours |
 | `LLM_MIN_BALANCE` | 5 | refuse to start below this many compute units |
-| `LLM_ALLOC_TIMEOUT` | 180 | seconds to wait for G4 allocation (1–600). Restart the local endpoint to apply changes. |
+| `LLM_ALLOC_TIMEOUT` | 180 | seconds to wait for GPU allocation (1–600). Restart the local endpoint to apply changes. |
 | `LLM_LANG` | system locale | `zh` for Simplified Chinese or `en` for English. Restart the local endpoint to change its progress messages. |
 | `LLM_COLAB_AUTH` | oauth2 | `oauth2` for Colab sign-in using the OS keyring on 0.8.0, or `adc` for configured Application Default Credentials |
 | `LLM_COLAB` | `colab` on PATH | path to an installed Colab CLI executable |
 | `LLM_IMAGES` | saved | `1` image input on, `0` off |
 | `LLM_CONTEXT` | saved | tokens per request, 4096-262144, or 32K, 64K, 131K, 262K |
-| `LLM_PROFILE` | unset | presets: `default` (images, 262K) or `fast` (text only, 131K, same as `--fast`) |
+| `LLM_PROFILE` | unset | presets: `default` (images, 131K) or `fast` (text only, 32K, same as `--fast`) |
 | `LLM_BIND` | 127.0.0.1 | listen address (see "Other devices") |
 | `HF_TOKEN` | none | your Hugging Face token, if anonymous downloads get rate-limited; sent only to the VM, deleted at stop |
-| `UNCENSOR` | saved | `0` serves ISTA-DASLab's original (censored) tensors |
-| `DRAFT` | 1 | `0` turns off the draft model (slower) |
+| `LLM_GPU` | A100 | the Colab accelerator to request: `A100`, `G4`, `L4`, `T4`, `H100` |
+| `LLM_DRAFT` | 1 | `0` turns off the FastMTP draft model (slower decode, saves 0.9 GB) |
+| `LLM_DEPTH` | 3 | tokens the draft proposes per step (`--spec-draft-n-max`) |
 | `LLM_YES` | unset | `1` answers yes to the install question and skips the settings questions |
-| `LLM_SESSION` | llm-ds41 | Colab session name |
+| `LLM_SESSION` | llm-qwen38 | Colab session name |
 
 ## Costs and safety nets
 
-- The G4 bills about 9 compute units per hour from allocation to stop. The live view and `status` show the running time and cost so far, and every stop prints what the session cost (from the running time, because Colab updates the balance a few minutes late).
-- **Idle stop:** after `LLM_IDLE_MIN` minutes without requests the GPU stops. The endpoint stays up and starts the GPU again on the next request (about 4 minutes).
+- The A100 bills at your plan's hourly rate from allocation to stop. The live view and `status` show the running time and cost so far, computed from the rate the Colab CLI reports (not hardcoded in this repo), and every stop prints what the session cost.
+- **Idle stop:** after `LLM_IDLE_MIN` minutes without requests the GPU stops. The endpoint stays up and starts the GPU again on the next request (about 2-3 minutes).
 - **Hard stop:** after `LLM_MAX_HOURS` hours.
 - **Watchdog:** a small background process stops the VM if the endpoint crashes, and also enforces the hard stop.
 - **Before you shut down, log off or put the computer to sleep, run `python3 llm.py down`.** The watchdog lives on your computer: when that sleeps, the VM keeps billing until Colab reclaims it.
@@ -162,17 +162,19 @@ Without a terminal (scripts, agents) nothing is asked and the saved values or de
 
 | You see | Why | Fix |
 | --- | --- | --- |
-| `G4 allocation timed out` | Colab did not finish allocating within `LLM_ALLOC_TIMEOUT` | retry later or allow more time, for example `LLM_ALLOC_TIMEOUT=300 python3 llm.py up` |
-| `no G4 GPU from Colab` | the Colab CLI returned an error | check the message for capacity, quota or connection details |
+| `A100 allocation timed out` | Colab did not finish allocating within `LLM_ALLOC_TIMEOUT` | retry later, allow more time (`LLM_ALLOC_TIMEOUT=300`), or fall back with `LLM_GPU=L4` (needs a smaller quant / context) |
+| `no A100 GPU from Colab` | the Colab CLI returned an error | check the message for capacity, quota or plan details |
 | `The Colab CLI cannot read your balance` | Colab usage or credentials are unavailable | `python3 llm.py setup` shows the Colab CLI result |
 | `Cannot verify Colab sessions` | the CLI could not confirm the active session list | check the connection and run `colab sessions` using the same auth mode |
 | `Colab OAuth2 needs an OS keyring` | Colab CLI 0.8.0 needs a keyring to store the OAuth token | set up or unlock your OS keyring, or use ADC with the Colab scope |
 | `boot failed on VM: ... FAILED` | a download or the build failed on the VM | `python3 llm.py logs` shows the step; `up` again usually works |
-| `GUARD: ... RAM available` | the VM ran short of RAM while loading | `up` again; if it repeats, use `--fast` |
+| `GUARD: weights did not reach the GPU (VRAM ...)` | the model did not fit or the CUDA build failed | check `logs` for the build error; drop the context or use `--fast` |
+| `checksums FAILED` | a download was truncated or corrupt | run `up` again; if it repeats set `HF_TOKEN` or check Hugging Face status |
+| `FastMTP patch FAILED` | the pinned llama.cpp commit changed or the patch did not apply | `logs`; report it rather than editing `vm/build.sh` |
 | `cannot serve on 127.0.0.1:18080` | another program uses the port | `LLM_PORT=18081 python3 llm.py up` |
 | `401 Invalid API Key` | wrong or missing key | use the key from `state/api_key` |
 | `403 unexpected Host header` | the app used a host name other than 127.0.0.1 or localhost | use `http://127.0.0.1:18080/v1` |
-| first request waits ~4 minutes | the GPU is starting | normal; later requests are fast |
+| first request waits ~2-3 minutes | the GPU is starting | normal; later requests are fast |
 | `The endpoint runs with ...` | changing image input or context while running | `python3 llm.py down`, then `up` |
 | `The endpoint is not running` (from `ask` or `opencode`) | nothing started yet, or it was stopped | `python3 llm.py up` |
 
@@ -182,12 +184,14 @@ The full local log is `state/llm.log`. Keys and tokens are redacted there.
 
 ```text
 llm.py               the whole client: setup, endpoint, VM lifecycle
-vm/boot.sh           cold start on the VM: downloads, build, server, memory layout
-vm/serve.sh          llama-server flags
-vm/build.sh          builds llama.cpp b11963 with vm/patches/series
-vm/patches/          PR #30966 plus 21 patches, applied in series order
-vm/*.py, vm/pin.c    downloader, uncensor splice, RAM punching, page pinning, port gate
-docs/                how it works, graphics, the video
+vm/boot.sh           cold start on the VM: downloads, checksums, build, server, port gate
+vm/serve.sh          llama-server flags, including the FastMTP draft
+vm/build.sh          builds llama.cpp at the model card's pinned commit with its FastMTP patch
+vm/jobs.py           the pinned Hugging Face download list
+vm/checksizes.py     size and sha256 verification of the three model files
+vm/pfetch.py         parallel range downloader
+vm/gate.py           opens port 18080 only after the warmup
+docs/                how it works, graphics
 tests/               offline tests with a fake Colab CLI and a mock server
 state/               your API key, SSH key, logs (created on first run, never committed)
 ```

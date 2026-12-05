@@ -156,7 +156,7 @@ class Case:
         if auth:
             headers['Authorization'] = 'Bearer ' + self.key
         if method == 'POST' and body is None:
-            body = {'model': 'ds41', 'messages': [{'role': 'user', 'content': 'Hello World!'}], 'stream': stream}
+            body = {'model': 'qwen38', 'messages': [{'role': 'user', 'content': 'Hello World!'}], 'stream': stream}
         t0 = time.time()
         conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers)
         r = conn.getresponse()
@@ -231,8 +231,8 @@ class ProxyTests(unittest.TestCase):
         c = Case(self, LLM_ALLOC_TIMEOUT='3', FAKE_ALLOC_S='20')
         c.serve()
         r = c.req(path='/_llm/up', body={}, timeout=10)
-        self.assertRegex(r.raw, rb'wait \d+ allocating a G4 GPU \(\d+:\d{2} left\)')
-        self.assertIn(b'FAILED G4 allocation timed out after 3 s', r.raw)
+        self.assertRegex(r.raw, rb'wait \d+ allocating a A100 GPU \(\d+:\d{2} left\)')
+        self.assertIn(b'FAILED A100 allocation timed out after 3 s', r.raw)
         self.assertEqual(len(c.calls('new')), 1)
         self.assertEqual(c.calls('upload'), [])
         c.wait(lambda: c.session_json() is None, 10)
@@ -273,7 +273,7 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(check['missing'], [])
         self.assertEqual(check['crlf'], [])
         self.assertEqual((check['secrets'], check['secret_modes']), (['key'], ['0o600']))
-        self.assertEqual((check['env']['CTX'], check['env']['MMPROJ']), ('524288', '1'))
+        self.assertEqual((check['env']['CTX'], check['env']['MMPROJ']), ('131072', '1'))
         r2 = c.req()
         self.assertEqual((r2.status, r2.content()), (200, 'ok'))
         self.assertLess(r2.t_headers, 2.0)
@@ -289,20 +289,25 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(r.comments, [])
 
     def test_02b_models_local_and_auth(self):
+        # pin the saved effort to low so qwen38-max's forced top level (xhigh) differs from it and the
+        # injected reasoning_effort is actually observable; with the xhigh default it would short-circuit
         c = Case(self)
+        with open(os.path.join(c.state, 'settings.json'), 'w') as f:
+            json.dump({'images': True, 'context': 131072, 'effort': 'low', 'idle_min': 10, 'max_hours': 6}, f)
+        c.key = read(os.path.join(c.state, 'api_key')).strip()
         c.serve()
         r = c.req(method='GET', path='/v1/models')
         self.assertEqual(r.status, 200)
         data = json.loads(r.raw)['data']
-        self.assertEqual([m['id'] for m in data], ['ds41', 'ds41-max'])
-        self.assertEqual((data[0]['context_length'], data[0]['image_input']), (262144, True))
+        self.assertEqual([m['id'] for m in data], ['qwen38', 'qwen38-max'])
+        self.assertEqual((data[0]['context_length'], data[0]['image_input']), (131072, True))
         self.assertEqual(c.req(method='GET', path='/v1/models', auth=False).status, 401)
         self.assertEqual(c.req(host='evil.example:%d' % c.port).status, 403)
         self.assertEqual(c.calls('new'), [])
         msgs = [{'role': 'user', 'content': 'hi'}]
         efforts = [json.loads(c.req(body={'model': m, 'messages': msgs, **x}).raw)['effort']
-                   for m, x in (('ds41-max', {}), ('ds41', {}), ('ds41-max', {'reasoning_effort': 'low'}))]
-        self.assertEqual(efforts, ['max', None, 'low'])
+                   for m, x in (('qwen38-max', {}), ('qwen38', {}), ('qwen38-max', {'reasoning_effort': 'low'}))]
+        self.assertEqual(efforts, ['xhigh', None, 'low'])
 
     def test_03_boot_failure(self):
         c = Case(self, LLM_BOOT_ENV='FAKE_MODE=fail X_EXTRA=1', FAKE_BOOT_S='1')
@@ -327,7 +332,7 @@ class ProxyTests(unittest.TestCase):
         self.assertLess(again.t_headers, 1.0)
         self.assertEqual(len(c.calls('new')), 1)
         env = json.loads(read(c.res('boot_check.json')))['env']
-        self.assertEqual((env['FAKE_MODE'], env['X_EXTRA'], env['CTX'], env['UBATCH']), ('fail', '1', '524288', '2048'))
+        self.assertEqual((env['FAKE_MODE'], env['X_EXTRA'], env['CTX'], env['UBATCH']), ('fail', '1', '131072', '512'))
 
     def test_04_idle_stop_and_restart(self):
         c = Case(self, LLM_IDLE_MIN='0.05')
@@ -364,13 +369,13 @@ class ProxyTests(unittest.TestCase):
         p = c.serve()
         r = c.llm('up')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for line in ('Starting a Colab G4 GPU', 'G4 GPU allocated', 'model downloaded (138 GB)', 'model loaded onto the GPU',
+        for line in ('Starting a Colab A100 GPU', 'A100 GPU allocated', 'model downloaded (18 GB)', 'model loaded onto the GPU',
                      'warmup answer done', 'Ready after 0:', 'Base URL   http://127.0.0.1:%d/v1' % c.port, 'API key    ' + c.key):
             self.assertIn(line, r.stdout)
         self.assertNotIn('\x1b[', r.stdout)
         again = c.llm('up')
         self.assertIn('The GPU is already running', again.stdout)
-        self.assertNotIn('Starting a Colab G4 GPU', again.stdout)
+        self.assertNotIn('Starting a Colab A100 GPU', again.stdout)
         self.assertEqual(c.llm('ask', 'hi').stdout.strip(), 'ok')
         st = c.llm('status')
         self.assertRegex(st.stdout, r'GPU +ready, idle 0:\d\d of 10 minutes, 1 request served, ran 0:\d\d, about 0\.\d\d compute units')
@@ -387,10 +392,10 @@ class ProxyTests(unittest.TestCase):
         c = Case(self)
         r = c.llm('up', '--fast')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('131,072 tokens per request · image input off · about 118.7 tok/s', r.stdout)
+        self.assertIn('32,768 tokens per request · image input off', r.stdout)
         lock = json.loads(read(os.path.join(c.state, 'serve.lock')))
-        self.assertEqual((lock['detached'], lock['choice']), (True, [False, 131072]))
-        self.assertEqual(json.loads(read(c.res('boot_check.json')))['env']['CTX'], '262144')
+        self.assertEqual((lock['detached'], lock['choice']), (True, [False, 32768]))
+        self.assertEqual(json.loads(read(c.res('boot_check.json')))['env']['CTX'], '32768')
         self.assertNotEqual(c.llm('up').returncode, 0)
         self.assertEqual(c.req().status, 200)
         r = c.llm('down')
@@ -411,8 +416,8 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(c.llm('up', '--fast').returncode, 0)
         r = c.llm('opencode', '/some/project')
         self.assertEqual(r.stdout.strip(), 'config=%s args=/some/project' % os.path.join(c.state, 'opencode.json'))
-        cfg = json.loads(read(os.path.join(c.state, 'opencode.json')))['provider']['ds41']
-        self.assertEqual((cfg['options']['baseURL'], cfg['models']['ds41']['limit']['context']), ('http://127.0.0.1:%d/v1' % c.port, 131072))
+        cfg = json.loads(read(os.path.join(c.state, 'opencode.json')))['provider']['qwen38']
+        self.assertEqual((cfg['options']['baseURL'], cfg['models']['qwen38']['limit']['context']), ('http://127.0.0.1:%d/v1' % c.port, 32768))
         self.assertEqual(c.llm('down').returncode, 0)
         c.wait(lambda: not procs_with(c.dir, '--detached'), 10)
         c.assert_all_stopped(self)
@@ -421,15 +426,17 @@ class ProxyTests(unittest.TestCase):
         c = Case(self)
         del c.env['LLM_IDLE_MIN'], c.env['LLM_MAX_HOURS']
         with open(os.path.join(c.state, 'settings.json'), 'w') as f:
-            json.dump({'images': False, 'context': 131072, 'effort': 'high', 'idle_min': 7, 'max_hours': 2, 'uncensor': False}, f)
+            json.dump({'images': False, 'context': 131072, 'effort': 'medium', 'idle_min': 7, 'max_hours': 2}, f)
         r = c.llm('up')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('ds41 (effort high)', r.stdout)
+        self.assertIn('qwen38 (effort medium)', r.stdout)
         self.assertIn('stops after 7 minutes without requests', r.stdout)
         env = json.loads(read(c.res('boot_check.json')))['env']
-        self.assertEqual((env['CTX'], env['UNCENSOR']), ('262144', '0'))
+        self.assertEqual((env['CTX'], env['SLOTS']), ('131072', '1'))
+        # the saved effort must reach llama-server, otherwise the setting is silently ignored
+        self.assertEqual(env['EFFORT'], 'medium')
         msgs = [{'role': 'user', 'content': 'hi'}]
-        self.assertEqual([json.loads(c.req(body={'model': m, 'messages': msgs}).raw)['effort'] for m in ('ds41', 'ds41-max')], ['high', 'max'])
+        self.assertEqual([json.loads(c.req(body={'model': m, 'messages': msgs}).raw)['effort'] for m in ('qwen38', 'qwen38-max')], [None, 'xhigh'])
         self.assertIn('hard stop 2 h', c.llm('settings').stderr)
         self.assertEqual(c.llm('down').returncode, 0)
         c.wait(lambda: not procs_with(c.dir, '--detached'), 10)
@@ -539,7 +546,7 @@ class ProxyTests(unittest.TestCase):
         self.assertIn('用法', c.llm('--help').stdout)
         r = c.llm('up')
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        for label in ('正在启动 Colab G4 GPU', 'G4 GPU 分配完成', '预热完成', '端点地址', 'API 密钥'):
+        for label in ('正在启动 Colab A100 GPU', 'A100 GPU 分配完成', '预热完成', '端点地址', 'API 密钥'):
             self.assertIn(label, r.stdout)
         usage_calls = c.calls('usage')
         r = c.llm('up')
@@ -598,14 +605,14 @@ class UnitTests(unittest.TestCase):
 
     def test_setup_outputs(self):
         L = self.llm
-        self.assertRegex(read(L.KEY_FILE), r'^sk-ds41-[0-9a-f]{48}\n$')
+        self.assertRegex(read(L.KEY_FILE), r'^sk-qwen38-[0-9a-f]{48}\n$')
         self.assertEqual(os.stat(L.KEY_FILE).st_mode & 0o777, 0o600)
         self.assertTrue(os.path.exists(L.SSH_KEY))
-        cfg = json.loads(read(os.path.join(L.STATE, 'opencode.json')))['provider']['ds41']
+        cfg = json.loads(read(os.path.join(L.STATE, 'opencode.json')))['provider']['qwen38']
         self.assertEqual(cfg['options']['baseURL'], 'http://127.0.0.1:18080/v1')
         self.assertEqual((cfg['options']['headerTimeout'], cfg['options']['chunkTimeout']), (1800000, 900000))
-        self.assertEqual(cfg['models']['ds41-max']['limit']['context'], 262144)
-        self.assertEqual(cfg['models']['ds41']['modalities']['input'], ['text', 'image'])
+        self.assertEqual(cfg['models']['qwen38-max']['limit']['context'], 131072)
+        self.assertEqual(cfg['models']['qwen38']['modalities']['input'], ['text', 'image'])
 
     def test_vm_files_in_sync(self):
         self.assertEqual(self.llm.missing_vm_files(), [])
@@ -628,7 +635,7 @@ class UnitTests(unittest.TestCase):
         finally:
             L.VM_DIR = old
         self.assertEqual(sorted(names), sorted(['vm/' + f for f in files] + ['secrets/key']))
-        self.assertIn('vm/patches/series', names)
+        self.assertIn('vm/build.sh', names)
         self.assertFalse([n for n, b in body.items() if b'\r' in b])
         self.assertEqual({names[n] for n in names if not n.startswith('vm/')}, {0o600})
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
@@ -636,10 +643,11 @@ class UnitTests(unittest.TestCase):
 
     def test_images_and_context_pick_a_measured_layout(self):
         L = self.llm
-        cases = {('0', '262144'): ("CTX='524288'", "MMPROJ='0'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
-                 ('1', '64K'): ("CTX='131072'", "MMPROJ='1'", "MOE_CACHE_MIB='70430'", "DMA='0'"),
-                 ('0', '32k'): ("CTX='65536'", "MMPROJ='0'", "MOE_CACHE_MIB='74231'", "DMA='1'"),
-                 ('0', '131072'): ("CTX='262144'", "UBATCH='3072'", "MMPROJ='0'", "DMA='1'")}
+        # images off and context <= 131072 picks the 'fast' layout (ubatch 1024); everything else is 'default' (512)
+        cases = {('0', '262144'): ("CTX='262144'", "MMPROJ='0'", "SLOTS='1'", "UBATCH='512'"),
+                 ('1', '64K'): ("CTX='65536'", "MMPROJ='1'", "SLOTS='1'", "UBATCH='512'"),
+                 ('0', '32k'): ("CTX='32768'", "MMPROJ='0'", "SLOTS='1'", "UBATCH='1024'"),
+                 ('0', '131072'): ("CTX='131072'", "UBATCH='1024'", "MMPROJ='0'", "SLOTS='1'")}
         try:
             for (images, context), want in cases.items():
                 os.environ['LLM_IMAGES'], os.environ['LLM_CONTEXT'] = images, context
@@ -655,11 +663,11 @@ class UnitTests(unittest.TestCase):
         os.environ['LLM_BOOT_ENV'] = 'DRAFT=0 X_A=1'
         try:
             envs = L.boot_env()
-            self.assertIn("CTX='524288'", envs)
+            self.assertIn("CTX='131072'", envs)
             self.assertIn("MMPROJ='1'", envs)
             self.assertIn("DRAFT='0' X_A='1'", envs)
             os.environ['LLM_PROFILE'] = 'fast'
-            self.assertIn("CTX='262144' UBATCH='3072' MMPROJ='0'", L.boot_env())
+            self.assertIn("CTX='32768' UBATCH='1024' MMPROJ='0'", L.boot_env())
             del os.environ['LLM_PROFILE']
             self.assertIn("(%s setsid nohup bash vm/boot.sh" % envs, L.boot_cmd(envs))
             os.environ['LLM_BOOT_ENV'] = "A=it's"
